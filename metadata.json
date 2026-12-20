@@ -1,0 +1,6 @@
+{
+  "name": "HotPot AI — 火鍋店 AI 行銷助理",
+  "description": "專為火鍋店老闆打造的繁體中文 AI 行銷管理平台，整合店家資料、顧客評論六面向分析、競品市場情報、行銷策略顧問與社群內容工作室。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
