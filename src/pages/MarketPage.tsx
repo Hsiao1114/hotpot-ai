@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { Plus, Edit3, Trash2, AlertCircle, X } from 'lucide-react';
-import type { Competitor, MarketSummary } from '../types';
-import { formatShortDate } from '../utils/metrics';
+import { Plus, Edit3, Trash2, AlertCircle, X, ArrowRight } from 'lucide-react';
+import type { Competitor, MarketSummary, StoreProfile } from '../types';
+import { formatShortDate, parsePriceRangeText } from '../utils/metrics';
 
 interface MarketPageProps {
+  store: StoreProfile;
   competitors: Competitor[];
   marketSummary: MarketSummary | null;
   onAddCompetitor: (payload: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'>) => Promise<void>;
@@ -13,6 +14,7 @@ interface MarketPageProps {
   ) => Promise<void>;
   onDeleteCompetitor: (id: string) => Promise<void>;
   onAnalyzeMarket: () => Promise<void>;
+  onUseOpportunityForStrategy: (opportunityText: string) => void;
 }
 
 const EMPTY_FORM: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'> = {
@@ -27,12 +29,14 @@ const EMPTY_FORM: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'> = {
 };
 
 export function MarketPage({
+  store,
   competitors,
   marketSummary,
   onAddCompetitor,
   onUpdateCompetitor,
   onDeleteCompetitor,
   onAnalyzeMarket,
+  onUseOpportunityForStrategy,
 }: MarketPageProps) {
   const [form, setForm] = useState(EMPTY_FORM);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -93,14 +97,35 @@ export function MarketPage({
     }
   };
 
+  // Compute price band comparison bounds
+  const parsedCompetitorPrices = competitors
+    .map((c) => ({ name: c.name, isSelf: false, range: parsePriceRangeText(c.priceRange), raw: c.priceRange }))
+    .filter((item): item is { name: string; isSelf: boolean; range: NonNullable<typeof item.range>; raw: string } => item.range !== null);
+
+  const priceRows = [
+    {
+      name: `${store.name}（本店均消）`,
+      isSelf: true,
+      range: { min: Math.max(0, store.averageSpend - 60), max: store.averageSpend + 60, mid: store.averageSpend },
+      raw: `均消 NT$ ${store.averageSpend.toLocaleString()} / 人`,
+    },
+    ...parsedCompetitorPrices,
+  ];
+
+  const globalMaxPrice = Math.max(
+    1200,
+    ...priceRows.map((p) => p.range.max),
+  );
+  const scaleMax = Math.ceil(globalMaxPrice / 200) * 200;
+
   return (
     <div className="space-y-8">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-[#0F2744]">市場情報</h2>
+          <h2 className="text-xl font-bold text-[#0F2744]">市場情報與競品比較</h2>
           <p className="mt-1 text-sm text-[#475569]">
-            手動記錄周邊競爭店家的價格帶、主打產品與促銷方式，協助找出自家定位切角。
+            手動維護周邊競品資料，系統會自動產生本店與競品的價格帶分布與橫向比較表，並整理可切入的市場機會。
           </p>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
@@ -125,7 +150,7 @@ export function MarketPage({
 
       {/* Explicit transparency note: no fake crawler */}
       <p className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3 text-xs leading-relaxed text-[#475569]">
-        資料來源說明：本頁不具備即時網路爬蟲功能，所有市場觀察皆根據您「手動輸入」的競品資料與預先建立的「範例資料」進行整理，確保資訊真實可控。
+        資料來源說明：本頁不具備即時網路爬蟲功能，所有比較圖表與市場機會皆根據「本店資料」及您「手動輸入」的競品資料與範例資料計算整理。
       </p>
 
       {aiError ? (
@@ -138,11 +163,137 @@ export function MarketPage({
         </div>
       ) : null}
 
+      {/* Visual Price Band Comparison */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#0F2744]">價格帶定位比較</h3>
+          <span className="text-xs text-[#64748B] tabular-nums">
+            新台幣／人（依目前輸入區間呈現，基準上限 NT$ {scaleMax.toLocaleString()}）
+          </span>
+        </div>
+
+        <div className="space-y-4">
+          {priceRows.map((row, idx) => {
+            const leftPct = Math.max(0, Math.min(96, (row.range.min / scaleMax) * 100));
+            const widthPct = Math.max(4, Math.min(100 - leftPct, ((row.range.max - row.range.min) / scaleMax) * 100));
+            return (
+              <div key={`${row.name}-${idx}`} className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center">
+                <div className="sm:col-span-4 truncate">
+                  <span
+                    className={`text-sm ${
+                      row.isSelf ? 'font-bold text-[#0F2744]' : 'font-medium text-[#334155]'
+                    }`}
+                  >
+                    {row.name}
+                  </span>
+                </div>
+                <div className="sm:col-span-6">
+                  <div className="relative h-3 w-full rounded-full bg-[#EEF2F7]">
+                    <div
+                      className={`absolute top-0 h-3 rounded-full ${
+                        row.isSelf ? 'bg-[#0F2744]' : 'bg-[#64748B]'
+                      }`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="sm:col-span-2 sm:text-right font-mono text-xs text-[#475569] tabular-nums whitespace-nowrap">
+                  {row.raw}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex justify-between border-t border-[#E2E8F0] pt-3 font-mono text-xs text-[#64748B] tabular-nums sm:pl-[33.333%] sm:pr-[16.666%]">
+          <span>0</span>
+          <span>{Math.round(scaleMax * 0.25)}</span>
+          <span>{Math.round(scaleMax * 0.5)}</span>
+          <span>{Math.round(scaleMax * 0.75)}</span>
+          <span>{scaleMax}+</span>
+        </div>
+      </section>
+
+      {/* Side-by-Side Comparison Matrix */}
+      <section className="overflow-hidden rounded-xl border border-[#E2E8F0] bg-white">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[#E2E8F0] px-6 py-4">
+          <h3 className="text-base font-semibold text-[#0F2744]">本店 vs. 競品比較矩陣</h3>
+          <span className="text-xs text-[#64748B] tabular-nums">
+            共比較 {competitors.length + 1} 家店家
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[780px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs text-[#64748B]">
+                <th className="py-3 pl-6 pr-4 font-medium">店家名稱</th>
+                <th className="py-3 pr-4 font-medium">型態 / 商圈</th>
+                <th className="py-3 pr-4 font-medium">價格帶</th>
+                <th className="py-3 pr-4 font-medium">主要特色</th>
+                <th className="py-3 pr-4 font-medium">主打產品</th>
+                <th className="py-3 pr-6 font-medium">促銷活動</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E2E8F0]">
+              {/* Self store highlighted row */}
+              <tr className="bg-[#F2F5FA]">
+                <td className="py-3.5 pl-6 pr-4 font-semibold text-[#0F2744]">
+                  {store.name}
+                  <span className="ml-1.5 text-xs font-normal text-[#1F487A]">· 本店</span>
+                </td>
+                <td className="py-3.5 pr-4 text-xs text-[#334155]">
+                  {store.hotpotTypes[0] || '精緻火鍋'}
+                </td>
+                <td className="py-3.5 pr-4 font-mono text-xs font-semibold text-[#0F2744] tabular-nums whitespace-nowrap">
+                  均消 NT$ {store.averageSpend.toLocaleString()}
+                </td>
+                <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
+                  {store.features[0] || '尚未設定特色'}
+                </td>
+                <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
+                  {store.broths.slice(0, 2).join('、') || '尚未設定湯底'}
+                </td>
+                <td className="py-3.5 pr-6 text-xs text-[#475569]">
+                  {store.customGoalNote ? '規劃中' : '請前往行銷顧問設定'}
+                </td>
+              </tr>
+
+              {competitors.map((comp) => (
+                <tr key={comp.id} className="hover:bg-[#F8FAFC]">
+                  <td className="py-3.5 pl-6 pr-4 font-medium text-[#0F2744]">
+                    {comp.name}
+                    {comp.isSample ? (
+                      <span className="ml-1.5 text-xs font-normal text-[#64748B]">· 範例</span>
+                    ) : null}
+                  </td>
+                  <td className="py-3.5 pr-4 text-xs text-[#475569]">
+                    {comp.hotpotStyle || '—'}
+                    {comp.district ? <span className="block text-[#64748B]">{comp.district}</span> : null}
+                  </td>
+                  <td className="py-3.5 pr-4 font-mono text-xs text-[#0F2744] tabular-nums whitespace-nowrap">
+                    {comp.priceRange || '—'}
+                  </td>
+                  <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
+                    {comp.specialty || '—'}
+                  </td>
+                  <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
+                    {comp.keyProducts || '—'}
+                  </td>
+                  <td className="py-3.5 pr-6 text-xs text-[#334155] leading-relaxed">
+                    {comp.promotions || '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Market Observation & Opportunity Summary */}
       {marketSummary ? (
         <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-base font-semibold text-[#0F2744]">市場觀察與機會摘要</h3>
+            <h3 className="text-base font-semibold text-[#0F2744]">市場觀察與機會整理</h3>
             <span className="text-xs text-[#64748B]">
               {marketSummary.source === 'sample' ? '範例資料' : 'Gemini AI 整理'} ·{' '}
               {formatShortDate(marketSummary.updatedAt)}
@@ -153,17 +304,27 @@ export function MarketPage({
 
           <div className="grid grid-cols-1 gap-6 border-t border-[#E2E8F0] pt-5 md:grid-cols-2">
             <div>
-              <h4 className="text-xs font-semibold text-[#166534]">市場機會</h4>
-              <ul className="mt-2 space-y-2 text-sm leading-relaxed text-[#334155]">
+              <h4 className="text-xs font-semibold text-[#166534]">可切入的市場機會</h4>
+              <ul className="mt-3 space-y-3">
                 {marketSummary.opportunities.map((op, idx) => (
-                  <li key={idx}>• {op}</li>
+                  <li key={idx} className="space-y-1.5 border-b border-[#F1F5F9] pb-3 last:border-b-0 last:pb-0">
+                    <p className="text-sm leading-relaxed text-[#334155]">• {op}</p>
+                    <button
+                      type="button"
+                      onClick={() => onUseOpportunityForStrategy(op)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#1F487A] hover:text-[#0F2744]"
+                    >
+                      <span>以此機會規劃行銷策略</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
                 ))}
               </ul>
             </div>
 
             <div>
               <h4 className="text-xs font-semibold text-[#9A3412]">競爭留意事項</h4>
-              <ul className="mt-2 space-y-2 text-sm leading-relaxed text-[#334155]">
+              <ul className="mt-3 space-y-2.5 text-sm leading-relaxed text-[#334155]">
                 {marketSummary.risks.map((risk, idx) => (
                   <li key={idx}>• {risk}</li>
                 ))}
@@ -182,7 +343,7 @@ export function MarketPage({
         </section>
       ) : null}
 
-      {/* Manual Competitor Form (Drawer/Panel) */}
+      {/* Manual Competitor Form */}
       {showForm ? (
         <section className="rounded-xl border border-[#0F2744]/25 bg-white p-6">
           <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-4">
@@ -339,10 +500,10 @@ export function MarketPage({
         </section>
       ) : null}
 
-      {/* Competitors Table / List */}
+      {/* Editable Competitor Cards */}
       <section className="overflow-hidden rounded-xl border border-[#E2E8F0] bg-white">
         <div className="flex items-baseline justify-between border-b border-[#E2E8F0] px-6 py-4">
-          <h3 className="text-base font-semibold text-[#0F2744]">競爭店家比較清單</h3>
+          <h3 className="text-base font-semibold text-[#0F2744]">競品資料明細與管理</h3>
           <span className="text-xs text-[#64748B] tabular-nums">共 {competitors.length} 家</span>
         </div>
 

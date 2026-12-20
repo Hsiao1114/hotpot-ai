@@ -13,7 +13,7 @@ import {
   triggerCsvDownload,
   type ParsedCsvReviewRow,
 } from '../utils/csv';
-import { computeReviewMetrics, formatShortDate } from '../utils/metrics';
+import { computeReviewMetrics, computeTopicBreakdown, formatShortDate } from '../utils/metrics';
 
 interface ReviewsPageProps {
   reviews: CustomerReview[];
@@ -50,7 +50,6 @@ export function ReviewsPage({
 }: ReviewsPageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Input mode toggle
   const [inputMode, setInputMode] = useState<'csv' | 'manual'>('csv');
 
   // CSV state
@@ -71,6 +70,8 @@ export function ReviewsPage({
   // List filter state
   const [sentimentFilter, setSentimentFilter] = useState<'all' | 'positive' | 'neutral' | 'negative'>('all');
   const [dimensionFilter, setDimensionFilter] = useState<'all' | ReviewDimensionKey>('all');
+  const [topicFilterKeywords, setTopicFilterKeywords] = useState<string[] | null>(null);
+  const [topicFilterLabel, setTopicFilterLabel] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
   // AI analysis state
@@ -78,11 +79,21 @@ export function ReviewsPage({
   const [aiNoticeError, setAiNoticeError] = useState('');
 
   const metrics = computeReviewMetrics(reviews);
+  const topicStats = computeTopicBreakdown(reviews);
+
+  const neutralRate =
+    metrics.total > 0 ? Math.round((metrics.neutralCount / metrics.total) * 100) : 0;
+  const negativeRate =
+    metrics.total > 0 ? Math.max(0, 100 - metrics.positiveRate - neutralRate) : 0;
 
   const filteredReviews = reviews.filter((r) => {
     if (sentimentFilter !== 'all' && r.sentiment !== sentimentFilter) return false;
     if (dimensionFilter !== 'all' && r.dimensionScores?.[dimensionFilter] === undefined) {
       return false;
+    }
+    if (topicFilterKeywords && topicFilterKeywords.length > 0) {
+      const hay = `${r.content} ${r.mentionedKeywords.join(' ')}`.toLowerCase();
+      if (!topicFilterKeywords.some((kw) => hay.includes(kw.toLowerCase()))) return false;
     }
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
@@ -94,6 +105,16 @@ export function ReviewsPage({
     }
     return true;
   });
+
+  const handleToggleTopicFilter = (label: string, keywords: string[]) => {
+    if (topicFilterLabel === label) {
+      setTopicFilterLabel('');
+      setTopicFilterKeywords(null);
+    } else {
+      setTopicFilterLabel(label);
+      setTopicFilterKeywords(keywords);
+    }
+  };
 
   const handleFileChange = (file: File | undefined) => {
     if (!file) return;
@@ -174,6 +195,16 @@ export function ReviewsPage({
   const sentimentLabel = (s: CustomerReview['sentiment']) =>
     s === 'positive' ? '正面評價' : s === 'neutral' ? '中立評價' : '需關注';
 
+  const topicToneText = (t: 'positive' | 'mixed' | 'negative') =>
+    t === 'positive' ? '偏正面' : t === 'negative' ? '偏負面' : '正負參半';
+
+  const topicToneClass = (t: 'positive' | 'mixed' | 'negative') =>
+    t === 'positive'
+      ? 'text-[#166534]'
+      : t === 'negative'
+        ? 'text-[#B91C1C]'
+        : 'text-[#92400E]';
+
   return (
     <div className="space-y-8">
       {/* Header */}
@@ -181,7 +212,7 @@ export function ReviewsPage({
         <div>
           <h2 className="text-xl font-bold text-[#0F2744]">顧客評論分析</h2>
           <p className="mt-1 text-sm text-[#475569]">
-            支援上傳 CSV 檔案或手動貼上評論文字，從湯底、肉品、服務、環境、價格與整體體驗六大面向整理顧客真實回饋。
+            支援 CSV 匯入與單筆輸入，提供情緒分布、主題熱點聚類與六大面向分析（湯底、肉品、服務、環境、價格、整體體驗）。
           </p>
         </div>
         <button
@@ -190,7 +221,7 @@ export function ReviewsPage({
           disabled={analyzing || reviews.length === 0}
           className="rounded-lg bg-[#0F2744] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#16355C] disabled:opacity-50 whitespace-nowrap shrink-0"
         >
-          {analyzing ? 'AI 分析中...' : '執行 AI 深度分析'}
+          {analyzing ? 'AI 情緒與主題分析中...' : '執行 AI 情緒與主題分析'}
         </button>
       </div>
 
@@ -204,13 +235,201 @@ export function ReviewsPage({
         </div>
       ) : null}
 
+      {/* Sentiment Distribution Overview */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#0F2744]">顧客情緒分布</h3>
+          <span className="text-xs text-[#64748B] tabular-nums">
+            依目前 {metrics.total} 則評論即時統計 · 點擊可篩選下方清單
+          </span>
+        </div>
+
+        {/* Proportional Bar */}
+        <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-[#E8EEF6]" aria-hidden="true">
+          {metrics.total > 0 ? (
+            <>
+              <div
+                className="h-full bg-[#15803D] transition-all"
+                style={{ width: `${metrics.positiveRate}%` }}
+              />
+              <div
+                className="h-full bg-[#D97706] transition-all"
+                style={{ width: `${neutralRate}%` }}
+              />
+              <div
+                className="h-full bg-[#DC2626] transition-all"
+                style={{ width: `${negativeRate}%` }}
+              />
+            </>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-1 divide-y divide-[#E2E8F0] sm:grid-cols-3 sm:divide-y-0 sm:divide-x">
+          <button
+            type="button"
+            onClick={() =>
+              setSentimentFilter((prev) => (prev === 'positive' ? 'all' : 'positive'))
+            }
+            className={`py-3 sm:py-1 sm:pr-6 text-left transition-opacity ${
+              sentimentFilter !== 'all' && sentimentFilter !== 'positive' ? 'opacity-50' : ''
+            }`}
+          >
+            <p className="text-xs font-medium text-[#166534]">正面情緒（4–5 星）</p>
+            <p className="mt-1 font-mono text-2xl font-semibold text-[#0F2744] tabular-nums">
+              {metrics.positiveRate}%
+              <span className="ml-2 text-xs font-normal text-[#64748B]">
+                {metrics.positiveCount} 則
+              </span>
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setSentimentFilter((prev) => (prev === 'neutral' ? 'all' : 'neutral'))
+            }
+            className={`py-3 sm:py-1 sm:px-6 text-left transition-opacity ${
+              sentimentFilter !== 'all' && sentimentFilter !== 'neutral' ? 'opacity-50' : ''
+            }`}
+          >
+            <p className="text-xs font-medium text-[#92400E]">中立情緒（3 星）</p>
+            <p className="mt-1 font-mono text-2xl font-semibold text-[#0F2744] tabular-nums">
+              {neutralRate}%
+              <span className="ml-2 text-xs font-normal text-[#64748B]">
+                {metrics.neutralCount} 則
+              </span>
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setSentimentFilter((prev) => (prev === 'negative' ? 'all' : 'negative'))
+            }
+            className={`py-3 sm:py-1 sm:pl-6 text-left transition-opacity ${
+              sentimentFilter !== 'all' && sentimentFilter !== 'negative' ? 'opacity-50' : ''
+            }`}
+          >
+            <p className="text-xs font-medium text-[#B91C1C]">負面／需關注（1–2 星）</p>
+            <p className="mt-1 font-mono text-2xl font-semibold text-[#0F2744] tabular-nums">
+              {metrics.total > 0 ? Math.round((metrics.negativeCount / metrics.total) * 100) : 0}%
+              <span className="ml-2 text-xs font-normal text-[#64748B]">
+                {metrics.negativeCount} 則
+              </span>
+            </p>
+          </button>
+        </div>
+
+        {reviewAnalysis?.sentimentInsight ? (
+          <p className="border-t border-[#E2E8F0] pt-4 text-sm leading-relaxed text-[#334155]">
+            <strong className="font-semibold text-[#0F2744]">情緒脈絡解讀：</strong>
+            {reviewAnalysis.sentimentInsight}
+          </p>
+        ) : null}
+      </section>
+
+      {/* Topic Analysis Grid (Real computed cluster table) */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#0F2744]">評論主題熱點分析</h3>
+          <span className="text-xs text-[#64748B]">
+            點擊任一主題可篩選相關顧客評論
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[660px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-[#E2E8F0] text-xs text-[#64748B]">
+                <th className="py-2.5 pr-4 font-medium">討論主題</th>
+                <th className="py-2.5 pr-4 text-right font-medium">提及次數</th>
+                <th className="py-2.5 pr-4 font-medium">情緒傾向</th>
+                <th className="py-2.5 pr-4 text-right font-medium">主題均分</th>
+                <th className="py-2.5 font-medium">高頻關鍵字</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E2E8F0]">
+              {topicStats.map((topic) => {
+                const isSelected = topicFilterLabel === topic.label;
+                return (
+                  <tr
+                    key={topic.id}
+                    className={`transition-colors ${
+                      isSelected ? 'bg-[#F2F5FA]' : 'hover:bg-[#F8FAFC]'
+                    }`}
+                  >
+                    <td className="py-3 pr-4">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTopicFilter(topic.label, topic.keywords)}
+                        className={`font-medium text-[#0F2744] hover:underline underline-offset-4 ${
+                          isSelected ? 'underline' : ''
+                        }`}
+                      >
+                        {topic.label}
+                      </button>
+                    </td>
+                    <td className="py-3 pr-4 text-right font-mono text-[#0F2744] tabular-nums">
+                      {topic.count} 則
+                    </td>
+                    <td className="py-3 pr-4">
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-medium whitespace-nowrap ${topicToneClass(topic.sentimentTone)}`}>
+                          {topic.count > 0 ? topicToneText(topic.sentimentTone) : '尚無資料'}
+                        </span>
+                        <span className="text-xs text-[#64748B] tabular-nums whitespace-nowrap">
+                          （正 {topic.positive} / 中 {topic.neutral} / 負 {topic.negative}）
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3 pr-4 text-right font-mono text-[#0F2744] tabular-nums">
+                      {topic.avgRating !== null ? `${topic.avgRating.toFixed(1)} / 5` : '—'}
+                    </td>
+                    <td className="py-3 text-xs text-[#475569]">
+                      {topic.matchedKeywords.length > 0 ? topic.matchedKeywords.join('、') : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* AI Topic Insights with Representative Quotes */}
+        {reviewAnalysis?.topics && reviewAnalysis.topics.length > 0 ? (
+          <div className="border-t border-[#E2E8F0] pt-5">
+            <div className="flex items-baseline justify-between gap-2">
+              <h4 className="text-sm font-semibold text-[#0F2744]">主題代表性心聲整理</h4>
+              <span className="text-xs text-[#64748B]">
+                {reviewAnalysis.source === 'sample' ? '範例資料' : 'Gemini AI 分析'}
+              </span>
+            </div>
+            <div className="mt-4 grid grid-cols-1 gap-x-8 gap-y-5 md:grid-cols-2">
+              {reviewAnalysis.topics.map((item, idx) => (
+                <div key={idx} className="space-y-1.5 border-b border-[#F1F5F9] pb-4 last:border-b-0">
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="text-sm font-semibold text-[#0F2744]">{item.name}</span>
+                    <span className={topicToneClass(item.sentiment)}>
+                      {topicToneText(item.sentiment)} · 約 {item.count} 則
+                    </span>
+                  </div>
+                  <p className="text-sm leading-relaxed text-[#334155]">{item.summary}</p>
+                  {item.representativeQuote ? (
+                    <p className="text-xs italic text-[#64748B]">{item.representativeQuote}</p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </section>
+
       {/* 6-Dimension Statistics + Summary */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* 6 Dimension Cards */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-6 lg:col-span-5">
           <div className="flex items-baseline justify-between">
             <h3 className="text-base font-semibold text-[#0F2744]">六大面向評分統計</h3>
-            <span className="text-xs text-[#64748B] tabular-nums">依 {metrics.total} 則評論計算</span>
+            <span className="text-xs text-[#64748B] tabular-nums">依 {metrics.total} 則計算</span>
           </div>
 
           <div className="mt-5 space-y-4">
@@ -249,7 +468,6 @@ export function ReviewsPage({
           <p className="mt-4 text-xs text-[#64748B]">點擊任一面向名稱，可快速篩選下方評論清單。</p>
         </div>
 
-        {/* Qualitative Analysis Summary */}
         <div className="rounded-xl border border-[#E2E8F0] bg-white p-6 lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-base font-semibold text-[#0F2744]">分析結果摘要</h3>
@@ -299,7 +517,7 @@ export function ReviewsPage({
             </div>
           ) : (
             <p className="mt-6 text-sm text-[#64748B]">
-              尚未建立質化摘要，請點擊右上角「執行 AI 深度分析」。
+              尚未建立質化摘要，請點擊右上角「執行 AI 情緒與主題分析」。
             </p>
           )}
         </div>
@@ -516,12 +734,11 @@ export function ReviewsPage({
                 required
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
-                placeholder="貼上顧客的真實留言，系統會自動辨識提到的面向（湯底、肉品、服務、環境、價格、整體體驗）..."
+                placeholder="貼上顧客的真實留言，系統會自動辨識情緒、討論主題與六大面向..."
                 className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm leading-relaxed focus:border-[#1F487A] focus:outline-none"
               />
             </div>
 
-            {/* Optional explicit 6-dimension scores */}
             <div className="border-t border-[#E2E8F0] pt-4">
               <p className="text-xs font-medium text-[#475569]">自訂六大面向分數（選填，留空則依評論關鍵字自動推估）</p>
               <div className="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -577,7 +794,19 @@ export function ReviewsPage({
                 onClick={() => setDimensionFilter('all')}
                 className="text-xs font-medium text-[#1F487A] underline underline-offset-4"
               >
-                已篩選面向：{DIMENSION_LABELS[dimensionFilter]}（清除）
+                面向：{DIMENSION_LABELS[dimensionFilter]}（清除）
+              </button>
+            ) : null}
+            {topicFilterLabel ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setTopicFilterLabel('');
+                  setTopicFilterKeywords(null);
+                }}
+                className="text-xs font-medium text-[#1F487A] underline underline-offset-4"
+              >
+                主題：{topicFilterLabel}（清除）
               </button>
             ) : null}
           </div>
@@ -657,7 +886,6 @@ export function ReviewsPage({
 
                   <p className="mt-2.5 text-sm leading-relaxed text-[#1E293B]">{review.content}</p>
 
-                  {/* Unboxed 6-dimension scores */}
                   <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569]">
                     {DIM_KEYS.filter((k) => review.dimensionScores?.[k] !== undefined).map((k) => (
                       <span key={k} className="tabular-nums">

@@ -90,6 +90,14 @@ async function readWorkspace(): Promise<WorkspaceData> {
     const raw = await fs.readFile(DATA_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as WorkspaceData;
     parsed.aiConfigured = isAiConfigured();
+    if (parsed.reviewAnalysis) {
+      if (typeof parsed.reviewAnalysis.sentimentInsight !== 'string') {
+        parsed.reviewAnalysis.sentimentInsight = '';
+      }
+      if (!Array.isArray(parsed.reviewAnalysis.topics)) {
+        parsed.reviewAnalysis.topics = [];
+      }
+    }
     return parsed;
   } catch {
     const seeded = createSeedWorkspace(isAiConfigured());
@@ -400,8 +408,8 @@ app.post('/api/reviews/analyze', async (_req, res) => {
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位資深台灣火鍋店餐飲營運顧問，請全部使用繁體中文回答，語氣清楚務實、讓不懂科技的火鍋店老闆也能馬上照做。分析面向需涵蓋湯底、肉品、服務、環境、價格與整體體驗。',
-      input: `店家名稱：${workspace.store.name}（${workspace.store.branchName}）\n請根據以下顧客評論產出重點摘要：\n${reviewSnippet}`,
+        '你是一位資深台灣火鍋店餐飲營運顧問，請全部使用繁體中文回答，語氣清楚務實、讓不懂科技的火鍋店老闆也能馬上照做。分析需涵蓋整體情緒脈絡、主題聚類（湯底、肉品、服務、環境、價格、附餐回訪等）以及六大面向表現。',
+      input: `店家名稱：${workspace.store.name}（${workspace.store.branchName}）\n請根據以下顧客評論產出情緒與主題分析報告：\n${reviewSnippet}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -409,6 +417,23 @@ app.post('/api/reviews/analyze', async (_req, res) => {
           type: 'object',
           properties: {
             summaryText: { type: 'string', description: '2 到 3 句的整體評論總結' },
+            sentimentInsight: { type: 'string', description: '說明正、中、負評情緒成因與轉換空間' },
+            topics: {
+              type: 'array',
+              description: '3 到 6 個最常出現的評論主題',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  count: { type: 'integer' },
+                  sentiment: { type: 'string', description: 'positive, mixed, or negative' },
+                  summary: { type: 'string' },
+                  keywords: { type: 'array', items: { type: 'string' } },
+                  representativeQuote: { type: 'string' },
+                },
+                required: ['name', 'count', 'sentiment', 'summary', 'keywords', 'representativeQuote'],
+              },
+            },
             strengths: {
               type: 'array',
               items: { type: 'string' },
@@ -425,7 +450,7 @@ app.post('/api/reviews/analyze', async (_req, res) => {
               description: '3 到 4 點立即可執行的改善或行銷動作',
             },
           },
-          required: ['summaryText', 'strengths', 'painPoints', 'recommendedActions'],
+          required: ['summaryText', 'sentimentInsight', 'topics', 'strengths', 'painPoints', 'recommendedActions'],
         },
       },
     });
@@ -436,13 +461,39 @@ app.post('/api/reviews/analyze', async (_req, res) => {
     }
     const parsed = JSON.parse(rawJson) as {
       summaryText: string;
+      sentimentInsight?: string;
+      topics?: Array<{
+        name?: string;
+        count?: number;
+        sentiment?: string;
+        summary?: string;
+        keywords?: string[];
+        representativeQuote?: string;
+      }>;
       strengths: string[];
       painPoints: string[];
       recommendedActions: string[];
     };
 
+    const normalizedTopics = (Array.isArray(parsed.topics) ? parsed.topics : [])
+      .slice(0, 6)
+      .map((t) => {
+        const sent =
+          t?.sentiment === 'positive' || t?.sentiment === 'negative' ? t.sentiment : 'mixed';
+        return {
+          name: safeString(t?.name, 40) || '其他討論',
+          count: Math.round(safeNumber(t?.count, 1, 1, workspace.reviews.length)),
+          sentiment: sent as 'positive' | 'mixed' | 'negative',
+          summary: safeString(t?.summary, 200),
+          keywords: safeStringArray(t?.keywords, 5, 24),
+          representativeQuote: safeString(t?.representativeQuote, 140),
+        };
+      });
+
     const summary: ReviewAnalysisSummary = {
       summaryText: safeString(parsed.summaryText, 600),
+      sentimentInsight: safeString(parsed.sentimentInsight, 400),
+      topics: normalizedTopics,
       strengths: safeStringArray(parsed.strengths, 5, 220),
       painPoints: safeStringArray(parsed.painPoints, 5, 220),
       recommendedActions: safeStringArray(parsed.recommendedActions, 5, 220),
@@ -643,33 +694,57 @@ app.post('/api/advisor/generate', async (req, res) => {
       return;
     }
     const extraContext = safeString(req.body?.extraContext, 500);
+    const budgetPreference = safeString(req.body?.budgetPreference, 80) || '低成本優先（免大型廣告預算）';
+    const includeReviews = req.body?.includeReviews !== false;
+    const includeMarket = req.body?.includeMarket !== false;
     const goalInfo = MARKETING_GOALS.find((g) => g.id === goalId);
     const workspace = await readWorkspace();
 
-    const compSummary = workspace.competitors
-      .slice(0, 8)
-      .map((c) => `${c.name}（${c.priceRange}，促銷：${c.promotions || '無'}）`)
-      .join('；');
+    const signatureMenu = workspace.store.menuItems
+      .filter((m) => m.isSignature)
+      .slice(0, 6)
+      .map((m) => `${m.name}（NT$${m.price}）`)
+      .join('、');
 
-    const reviewBrief = workspace.reviews
-      .slice(0, 12)
-      .map((r) => `[${r.rating}星] ${r.content.slice(0, 80)}`)
-      .join('\n');
+    const compSummary = includeMarket
+      ? workspace.competitors
+          .slice(0, 8)
+          .map((c) => `${c.name}（${c.priceRange}，特色：${c.specialty || '無'}，促銷：${c.promotions || '無'}）`)
+          .join('；')
+      : '';
+
+    const reviewBrief = includeReviews
+      ? workspace.reviews
+          .slice(0, 12)
+          .map((r) => `[${r.rating}星] ${r.content.slice(0, 90)}`)
+          .join('\n')
+      : '';
+
+    const basisParts = [
+      `${workspace.store.name}（均消 NT$${workspace.store.averageSpend}／${workspace.store.seatCount} 席）`,
+      `湯底 ${workspace.store.broths.length} 種`,
+      signatureMenu ? `招牌品項 ${workspace.store.menuItems.filter((m) => m.isSignature).length} 項` : '',
+      includeReviews ? `評論 ${workspace.reviews.length} 則` : '',
+      includeMarket ? `競品 ${workspace.competitors.length} 家` : '',
+    ].filter(Boolean);
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位專精台灣火鍋店的資深行銷顧問，請使用繁體中文提供務實、預算友善、店內員工馬上能執行的策略。',
+        '你是一位專精台灣火鍋店的資深行銷顧問，請嚴格根據老闆提供的「店家實際資料」（菜色、價格、客群、營業時間與已選評論/競品）提出可執行的繁體中文行銷策略。切勿套用空泛口號，每個策略都要具體提及本店湯底或菜單亮點。',
       input: [
         `行銷目標：${goalInfo?.label ?? goalId}（${goalInfo?.description ?? ''}）`,
-        `本店資料：${workspace.store.name}，地址 ${workspace.store.address}，均消 NT$${workspace.store.averageSpend}，座位 ${workspace.store.seatCount} 席`,
+        `預算條件：${budgetPreference}`,
+        `本店資料：${workspace.store.name}（${workspace.store.branchName}），地址 ${workspace.store.address}，營業時間 ${workspace.store.businessHours}，均消 NT$${workspace.store.averageSpend}，座位 ${workspace.store.seatCount} 席`,
+        `火鍋型態：${workspace.store.hotpotTypes.join('、')}`,
         `主打湯底：${workspace.store.broths.join('、')}`,
+        `招牌菜單：${signatureMenu || '尚未標記招牌'}`,
         `店家特色：${workspace.store.features.join('；')}`,
         `目標客群：${workspace.store.targetAudience}`,
         `補充條件：${extraContext || workspace.store.customGoalNote || '無'}`,
-        `手動輸入競品：${compSummary || '尚無'}`,
-        `顧客評論摘要：\n${reviewBrief || '尚無'}`,
+        includeMarket ? `手動輸入競品：${compSummary || '尚無'}` : '本次未納入競品比較資料',
+        includeReviews ? `顧客評論摘要：\n${reviewBrief || '尚無'}` : '本次未納入顧客評論資料',
       ].join('\n'),
       response_format: {
         type: 'text',
@@ -742,6 +817,8 @@ app.post('/api/advisor/generate', async (req, res) => {
       goalId,
       goalLabel: goalInfo?.label ?? goalId,
       headline: safeString(parsed.headline, 200),
+      storeBasisSummary: basisParts.join(' · '),
+      budgetPreference,
       problemAnalysis: safeStringArray(parsed.problemAnalysis, 5, 220),
       storeStrengths: safeStringArray(parsed.storeStrengths, 5, 220),
       marketOpportunities: safeStringArray(parsed.marketOpportunities, 5, 220),
@@ -800,6 +877,8 @@ app.put('/api/content/:platform', async (req, res) => {
       platformLabel: PLATFORM_META[platform].label,
       topic: safeString(body.topic, 160) || existing.topic,
       tone: safeString(body.tone, 80) || existing.tone,
+      sourceStrategyTitle: safeString(body.sourceStrategyTitle, 140) || existing.sourceStrategyTitle,
+      sourceGoalLabel: safeString(body.sourceGoalLabel, 80) || existing.sourceGoalLabel,
       headline: safeString(body.headline, 220),
       caption: safeString(body.caption, 2500),
       hashtags: safeStringArray(body.hashtags, 20, 40).map((tag) =>
@@ -809,6 +888,7 @@ app.put('/api/content/:platform', async (req, res) => {
         durationSec: Math.round(safeNumber(body.videoScript?.durationSec, 15, 5, 180)),
         hook: safeString(body.videoScript?.hook, 300),
         scenes: safeStringArray(body.videoScript?.scenes, 8, 250),
+        voiceoverTip: safeString(body.videoScript?.voiceoverTip, 260) || existing.videoScript?.voiceoverTip,
       },
       cta: safeString(body.cta, 260),
       updatedAt: new Date().toISOString(),
@@ -843,24 +923,47 @@ app.post('/api/content/regenerate', async (req, res) => {
 
     const topic = safeString(req.body?.topic, 200);
     const tone = safeString(req.body?.tone, 100);
+    const sourceGoalLabel = safeString(req.body?.sourceGoalLabel, 80);
+    const sourceStrategyTitle = safeString(req.body?.sourceStrategyTitle, 140);
+    const sourceStrategyDescription = safeString(req.body?.sourceStrategyDescription, 420);
+    const targetChannel = safeString(req.body?.targetChannel, 120);
+    const videoDurationTarget = Math.round(safeNumber(req.body?.videoDurationTarget, 20, 10, 60));
+
     const workspace = await readWorkspace();
     const meta = PLATFORM_META[platform];
+
+    const strategyBlock = sourceStrategyTitle
+      ? [
+          `【要轉換的行銷策略】`,
+          `行銷目標：${sourceGoalLabel || '未指定'}`,
+          `核心策略：${sourceStrategyTitle}`,
+          `策略內容：${sourceStrategyDescription || '無'}`,
+          targetChannel ? `建議管道：${targetChannel}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位擅長經營台灣餐飲社群的文案總監，請全程使用自然道地的繁體中文，切勿過度誇大或寫出虛假評價。',
+        '你是一位擅長經營台灣餐飲社群的文案總監，請將行銷策略精準轉換成自然道地的繁體中文「社群貼文」與「手機直拍短影音腳本」，切勿過度誇大或寫出虛假評價。',
       input: [
-        `平台：${meta.label}（${meta.audienceHint}）`,
+        `發布平台：${meta.label}（${meta.audienceHint}）`,
         `店家：${workspace.store.name}（${workspace.store.branchName}）`,
         `地址：${workspace.store.address}`,
+        `電話：${workspace.store.phone}`,
         `主打湯底：${workspace.store.broths.join('、')}`,
         `店家特色：${workspace.store.features.join('；')}`,
         `目標客群：${workspace.store.targetAudience}`,
-        `貼文主題：${topic || '推廣招牌湯底與平日優惠'}`,
+        strategyBlock,
+        `貼文主題補充：${topic || sourceStrategyTitle || '推廣招牌湯底與平日優惠'}`,
         `語氣風格：${tone || '親切有溫度、讓客人一眼想訂位'}`,
-      ].join('\n'),
+        `短影音建議目標秒數：約 ${videoDurationTarget} 秒`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -876,8 +979,9 @@ app.post('/api/content/regenerate', async (req, res) => {
                 durationSec: { type: 'integer' },
                 hook: { type: 'string' },
                 scenes: { type: 'array', items: { type: 'string' } },
+                voiceoverTip: { type: 'string' },
               },
-              required: ['durationSec', 'hook', 'scenes'],
+              required: ['durationSec', 'hook', 'scenes', 'voiceoverTip'],
             },
             cta: { type: 'string' },
           },
@@ -892,24 +996,29 @@ app.post('/api/content/regenerate', async (req, res) => {
       headline: string;
       caption: string;
       hashtags: string[];
-      videoScript: { durationSec: number; hook: string; scenes: string[] };
+      videoScript: { durationSec: number; hook: string; scenes: string[]; voiceoverTip?: string };
       cta: string;
     };
 
     const draft: ContentDraft = {
       platform,
       platformLabel: meta.label,
-      topic: topic || workspace.contentDrafts[platform].topic,
+      topic: topic || sourceStrategyTitle || workspace.contentDrafts[platform].topic,
       tone: tone || workspace.contentDrafts[platform].tone,
+      sourceStrategyTitle: sourceStrategyTitle || undefined,
+      sourceGoalLabel: sourceGoalLabel || undefined,
       headline: safeString(parsed.headline, 220),
       caption: safeString(parsed.caption, 2500),
       hashtags: safeStringArray(parsed.hashtags, 12, 40).map((t) =>
         t.startsWith('#') ? t : `#${t}`,
       ),
       videoScript: {
-        durationSec: Math.round(safeNumber(parsed.videoScript?.durationSec, 18, 8, 90)),
+        durationSec: Math.round(
+          safeNumber(parsed.videoScript?.durationSec, videoDurationTarget, 8, 90),
+        ),
         hook: safeString(parsed.videoScript?.hook, 300),
-        scenes: safeStringArray(parsed.videoScript?.scenes, 6, 250),
+        scenes: safeStringArray(parsed.videoScript?.scenes, 7, 260),
+        voiceoverTip: safeString(parsed.videoScript?.voiceoverTip, 260),
       },
       cta: safeString(parsed.cta, 260),
       updatedAt: new Date().toISOString(),

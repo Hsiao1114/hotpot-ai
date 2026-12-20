@@ -1,34 +1,80 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertCircle, ArrowRight } from 'lucide-react';
-import type { AdvisorStrategy, MarketingGoalId, NavSection } from '../types';
+import type {
+  AdvisorStrategy,
+  MarketingGoalId,
+  StoreProfile,
+} from '../types';
 import { MARKETING_GOALS } from '../types';
 import { formatShortDate } from '../utils/metrics';
 
+export interface StrategyToStudioPayload {
+  goalId: MarketingGoalId;
+  goalLabel: string;
+  strategyIndex: number;
+  strategyTitle: string;
+  strategyDescription: string;
+  channel: string;
+}
+
 interface AdvisorPageProps {
+  store: StoreProfile;
+  reviewCount: number;
+  competitorCount: number;
   currentGoalId: MarketingGoalId;
   strategies: Record<MarketingGoalId, AdvisorStrategy>;
-  onGenerateStrategy: (goalId: MarketingGoalId, extraContext: string) => Promise<void>;
-  onNavigate: (section: NavSection) => void;
+  prefilledContext: string;
+  onClearPrefilledContext: () => void;
+  onGenerateStrategy: (
+    goalId: MarketingGoalId,
+    extraContext: string,
+    options: {
+      budgetPreference: string;
+      includeReviews: boolean;
+      includeMarket: boolean;
+    },
+  ) => Promise<void>;
+  onConvertStrategyToStudio: (payload: StrategyToStudioPayload) => void;
 }
 
 export function AdvisorPage({
+  store,
+  reviewCount,
+  competitorCount,
   currentGoalId,
   strategies,
+  prefilledContext,
+  onClearPrefilledContext,
   onGenerateStrategy,
-  onNavigate,
+  onConvertStrategyToStudio,
 }: AdvisorPageProps) {
   const [selectedGoal, setSelectedGoal] = useState<MarketingGoalId>(currentGoalId);
   const [extraContext, setExtraContext] = useState('');
+  const [budgetPreference, setBudgetPreference] = useState('低成本優先（免大型廣告預算）');
+  const [includeReviews, setIncludeReviews] = useState(true);
+  const [includeMarket, setIncludeMarket] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [aiError, setAiError] = useState('');
 
+  useEffect(() => {
+    if (prefilledContext) {
+      setExtraContext(`請針對此市場機會規劃策略：${prefilledContext}`);
+      onClearPrefilledContext();
+    }
+  }, [prefilledContext, onClearPrefilledContext]);
+
   const strategy = strategies[selectedGoal] ?? strategies.weekday_boost;
+  const signatureCount = store.menuItems.filter((m) => m.isSignature).length;
 
   const handleGenerate = async () => {
     setAiError('');
     setGenerating(true);
     try {
-      await onGenerateStrategy(selectedGoal, extraContext);
+      await onGenerateStrategy(selectedGoal, extraContext, {
+        budgetPreference,
+        includeReviews,
+        includeMarket,
+      });
     } catch (err) {
       setAiError(err instanceof Error ? err.message : '無法產生行銷策略。');
     } finally {
@@ -43,22 +89,53 @@ export function AdvisorPage({
         <div>
           <h2 className="text-xl font-bold text-[#0F2744]">AI 行銷顧問</h2>
           <p className="mt-1 text-sm text-[#475569]">
-            選擇您現階段最想達成的行銷目標，查看診斷分析、店家優勢、具體策略、執行步驟與成效指標。
+            直接根據您的店家資料、招牌菜色、顧客評論與競品差異，產出可執行的行銷策略並一鍵轉成貼文與短影音腳本。
           </p>
         </div>
         <button
           type="button"
-          onClick={() => onNavigate('studio')}
+          onClick={() => {
+            const first = strategy.coreStrategies[0];
+            if (first) {
+              onConvertStrategyToStudio({
+                goalId: strategy.goalId,
+                goalLabel: strategy.goalLabel,
+                strategyIndex: 0,
+                strategyTitle: first.title,
+                strategyDescription: first.description,
+                channel: first.channel,
+              });
+            }
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F2744] hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
         >
-          <span>依策略前往寫文案</span>
+          <span>將主策略轉成貼文腳本</span>
           <ArrowRight className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Goal Selection & Generate Controls */}
+      {/* Store Data Basis Summary */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white px-6 py-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[#475569]">
+          <span className="font-semibold text-[#0F2744]">目前引用店家資料依據</span>
+          <span aria-hidden="true" className="text-[#CBD5E1]">|</span>
+          <span>
+            {store.name}（均消 NT$ {store.averageSpend.toLocaleString()} · {store.seatCount} 席）
+          </span>
+          <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+          <span className="tabular-nums">湯底 {store.broths.length} 種</span>
+          <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+          <span className="tabular-nums">招牌菜 {signatureCount} 項</span>
+          <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+          <span className="tabular-nums">評論 {reviewCount} 則</span>
+          <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+          <span className="tabular-nums">競品 {competitorCount} 家</span>
+        </div>
+      </section>
+
+      {/* Goal Selection & Grounding Controls */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
-        <h3 className="text-sm font-semibold text-[#0F2744]">步驟 1：選擇行銷目標</h3>
+        <h3 className="text-sm font-semibold text-[#0F2744]">步驟 1：選擇行銷目標與參考條件</h3>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {MARKETING_GOALS.map((goal) => {
             const active = selectedGoal === goal.id;
@@ -89,22 +166,68 @@ export function AdvisorPage({
           })}
         </div>
 
-        <div className="flex flex-col gap-3 border-t border-[#E2E8F0] pt-4 sm:flex-row sm:items-center">
-          <input
-            type="text"
-            value={extraContext}
-            onChange={(e) => setExtraContext(e.target.value)}
-            placeholder="補充條件（選填），例如：預算每月 NT$ 5,000 內、下個月想推新湯底..."
-            className="flex-1 rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm focus:border-[#1F487A] focus:outline-none"
-          />
-          <button
-            type="button"
-            onClick={handleGenerate}
-            disabled={generating}
-            className="rounded-lg bg-[#0F2744] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#16355C] disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            {generating ? '策略生成中...' : '產生專屬 AI 策略'}
-          </button>
+        <div className="grid grid-cols-1 gap-4 border-t border-[#E2E8F0] pt-4 lg:grid-cols-12 lg:items-end">
+          <div className="lg:col-span-3">
+            <label htmlFor="budget-pref" className="block text-xs font-medium text-[#334155]">
+              預算偏好
+            </label>
+            <select
+              id="budget-pref"
+              value={budgetPreference}
+              onChange={(e) => setBudgetPreference(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-sm focus:border-[#1F487A] focus:outline-none"
+            >
+              <option value="低成本優先（免大型廣告預算）">低成本優先（免大型廣告）</option>
+              <option value="每月 NT$ 5,000 以內小額曝光">每月 NT$ 5,000 以內</option>
+              <option value="每月 NT$ 15,000 以內成長推廣">每月 NT$ 15,000 以內</option>
+            </select>
+          </div>
+
+          <div className="lg:col-span-6">
+            <label htmlFor="advisor-extra" className="block text-xs font-medium text-[#334155]">
+              補充條件或檔期需求（選填）
+            </label>
+            <input
+              id="advisor-extra"
+              type="text"
+              value={extraContext}
+              onChange={(e) => setExtraContext(e.target.value)}
+              placeholder="例如：下個月想推新湯底、希望平日 18:00 前增加雙人訂位..."
+              className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm focus:border-[#1F487A] focus:outline-none"
+            />
+          </div>
+
+          <div className="lg:col-span-3">
+            <button
+              type="button"
+              onClick={handleGenerate}
+              disabled={generating}
+              className="w-full rounded-lg bg-[#0F2744] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#16355C] disabled:opacity-50 whitespace-nowrap"
+            >
+              {generating ? '依店家資料生成中...' : '依店家資料產生策略'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-5 text-xs text-[#475569] lg:col-span-12">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeReviews}
+                onChange={(e) => setIncludeReviews(e.target.checked)}
+                className="rounded border-[#CBD5E1] text-[#0F2744]"
+              />
+              納入顧客評論情緒與痛點分析（{reviewCount} 則）
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeMarket}
+                onChange={(e) => setIncludeMarket(e.target.checked)}
+                className="rounded border-[#CBD5E1] text-[#0F2744]"
+              />
+              納入周邊競品比較資訊（{competitorCount} 家）
+            </label>
+          </div>
         </div>
 
         {aiError ? (
@@ -118,10 +241,13 @@ export function AdvisorPage({
         ) : null}
       </section>
 
-      {/* Strategy Headline */}
+      {/* Strategy Headline & Diagnostics */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 sm:p-8">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B]">
-          <span>目標：{strategy.goalLabel}</span>
+          <span>
+            目標：{strategy.goalLabel}
+            {strategy.budgetPreference ? ` · ${strategy.budgetPreference}` : ''}
+          </span>
           <span>
             {strategy.source === 'sample' ? '範例資料' : 'Gemini AI 產生'} ·{' '}
             {formatShortDate(strategy.generatedAt)}
@@ -130,8 +256,12 @@ export function AdvisorPage({
         <h3 className="mt-2 text-xl sm:text-2xl font-bold leading-snug text-[#0F2744]">
           {strategy.headline}
         </h3>
+        {strategy.storeBasisSummary ? (
+          <p className="mt-2 text-xs text-[#64748B]">
+            分析依據：{strategy.storeBasisSummary}
+          </p>
+        ) : null}
 
-        {/* Three Diagnostic Columns */}
         <div className="mt-6 grid grid-cols-1 gap-6 border-t border-[#E2E8F0] pt-6 lg:grid-cols-3">
           <div>
             <h4 className="text-sm font-semibold text-[#0F2744]">問題分析</h4>
@@ -160,21 +290,50 @@ export function AdvisorPage({
         </div>
       </section>
 
-      {/* Core Marketing Strategies */}
+      {/* Core Marketing Strategies with 1-click conversion */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
-        <h3 className="text-base font-semibold text-[#0F2744]">核心行銷策略</h3>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#0F2744]">核心行銷策略</h3>
+          <span className="text-xs text-[#64748B]">
+            點擊右側按鈕，可直接將該策略帶入內容工作室轉換成貼文與短影音腳本
+          </span>
+        </div>
+
         <div className="mt-4 divide-y divide-[#E2E8F0]">
           {strategy.coreStrategies.map((s, idx) => (
             <div key={idx} className="py-5 first:pt-2 last:pb-1">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h4 className="text-base font-semibold text-[#0F2744]">
-                  <span className="mr-2 font-mono text-sm text-[#64748B]">0{idx + 1}.</span>
-                  {s.title}
-                </h4>
-                <span className="text-xs text-[#64748B]">預算建議：{s.budgetLevel}</span>
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <h4 className="text-base font-semibold text-[#0F2744]">
+                    <span className="mr-2 font-mono text-sm text-[#64748B]">0{idx + 1}.</span>
+                    {s.title}
+                  </h4>
+                  <p className="mt-2 text-sm leading-relaxed text-[#334155]">{s.description}</p>
+                  <p className="mt-2 text-xs text-[#475569]">
+                    建議管道：{s.channel}
+                    <span className="mx-2 text-[#CBD5E1]" aria-hidden="true">·</span>
+                    <span>預算建議：{s.budgetLevel}</span>
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onConvertStrategyToStudio({
+                      goalId: strategy.goalId,
+                      goalLabel: strategy.goalLabel,
+                      strategyIndex: idx,
+                      strategyTitle: s.title,
+                      strategyDescription: s.description,
+                      channel: s.channel,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F2744] bg-white px-3.5 py-2 text-xs font-medium text-[#0F2744] transition-colors hover:bg-[#0F2744] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <span>轉成貼文與腳本</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <p className="mt-2 text-sm leading-relaxed text-[#334155]">{s.description}</p>
-              <p className="mt-2 text-xs text-[#475569]">建議曝光管道：{s.channel}</p>
             </div>
           ))}
         </div>

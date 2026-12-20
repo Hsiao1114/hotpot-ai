@@ -116,10 +116,21 @@ export const api = {
   generateStrategy(
     goalId: MarketingGoalId,
     extraContext: string,
+    options?: {
+      budgetPreference?: string;
+      includeReviews?: boolean;
+      includeMarket?: boolean;
+    },
   ): Promise<{ strategy: AdvisorStrategy }> {
     return requestJson<{ strategy: AdvisorStrategy }>('/api/advisor/generate', {
       method: 'POST',
-      body: JSON.stringify({ goalId, extraContext }),
+      body: JSON.stringify({
+        goalId,
+        extraContext,
+        budgetPreference: options?.budgetPreference ?? '',
+        includeReviews: options?.includeReviews ?? true,
+        includeMarket: options?.includeMarket ?? true,
+      }),
     });
   },
 
@@ -140,6 +151,11 @@ export const api = {
     platform: SocialPlatform;
     topic: string;
     tone: string;
+    sourceGoalLabel?: string;
+    sourceStrategyTitle?: string;
+    sourceStrategyDescription?: string;
+    targetChannel?: string;
+    videoDurationTarget?: number;
   }): Promise<{ draft: ContentDraft }> {
     return requestJson<{ draft: ContentDraft }>('/api/content/regenerate', {
       method: 'POST',

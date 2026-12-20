@@ -1,13 +1,32 @@
 import { useEffect, useState } from 'react';
 import { Copy, Check, Save, RefreshCw, AlertCircle, Edit3 } from 'lucide-react';
-import type { ContentDraft, SocialPlatform } from '../types';
-import { PLATFORM_META } from '../types';
+import type {
+  AdvisorStrategy,
+  ContentDraft,
+  MarketingGoalId,
+  SocialPlatform,
+} from '../types';
+import { MARKETING_GOALS, PLATFORM_META } from '../types';
 import { formatShortDate } from '../utils/metrics';
+import type { StrategyToStudioPayload } from './AdvisorPage';
 
 interface StudioPageProps {
   drafts: Record<SocialPlatform, ContentDraft>;
+  strategies: Record<MarketingGoalId, AdvisorStrategy>;
+  currentGoalId: MarketingGoalId;
+  linkedStrategy: StrategyToStudioPayload | null;
+  onClearLinkedStrategy: () => void;
   onSaveDraft: (platform: SocialPlatform, draft: ContentDraft) => Promise<void>;
-  onRegenerate: (platform: SocialPlatform, topic: string, tone: string) => Promise<void>;
+  onRegenerate: (payload: {
+    platform: SocialPlatform;
+    topic: string;
+    tone: string;
+    sourceGoalLabel?: string;
+    sourceStrategyTitle?: string;
+    sourceStrategyDescription?: string;
+    targetChannel?: string;
+    videoDurationTarget?: number;
+  }) => Promise<void>;
   onCopySuccess: (label: string) => void;
 }
 
@@ -15,6 +34,10 @@ const PLATFORMS: SocialPlatform[] = ['instagram', 'facebook', 'threads'];
 
 export function StudioPage({
   drafts,
+  strategies,
+  currentGoalId,
+  linkedStrategy,
+  onClearLinkedStrategy,
   onSaveDraft,
   onRegenerate,
   onCopySuccess,
@@ -27,8 +50,38 @@ export function StudioPage({
   const [aiError, setAiError] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Strategy-to-content selector state
+  const [strategyGoalId, setStrategyGoalId] = useState<MarketingGoalId>(currentGoalId);
+  const [strategyIdx, setStrategyIdx] = useState<number>(0);
+  const [videoDurationTarget, setVideoDurationTarget] = useState<number>(20);
+
   const [hashtagInput, setHashtagInput] = useState('');
   const [scenesInput, setScenesInput] = useState('');
+
+  // Handle incoming bridge from AI Marketing Advisor
+  useEffect(() => {
+    if (!linkedStrategy) return;
+    setStrategyGoalId(linkedStrategy.goalId);
+    setStrategyIdx(linkedStrategy.strategyIndex);
+
+    // Pick best matching platform based on recommended channel
+    const ch = linkedStrategy.channel.toLowerCase();
+    if (ch.includes('threads')) {
+      setPlatform('threads');
+    } else if (ch.includes('facebook') || ch.includes('fb')) {
+      setPlatform('facebook');
+    } else {
+      setPlatform('instagram');
+    }
+
+    setDraft((prev) => ({
+      ...prev,
+      topic: linkedStrategy.strategyTitle,
+      sourceGoalLabel: linkedStrategy.goalLabel,
+      sourceStrategyTitle: linkedStrategy.strategyTitle,
+    }));
+    onClearLinkedStrategy();
+  }, [linkedStrategy, onClearLinkedStrategy]);
 
   useEffect(() => {
     const current = drafts[platform];
@@ -38,6 +91,10 @@ export function StudioPage({
     setIsEditing(false);
     setAiError('');
   }, [platform, drafts]);
+
+  const activeStrategyObj = strategies[strategyGoalId] ?? strategies.weekday_boost;
+  const chosenCoreStrategy =
+    activeStrategyObj.coreStrategies[strategyIdx] ?? activeStrategyObj.coreStrategies[0];
 
   const copyText = async (key: string, label: string, text: string) => {
     try {
@@ -84,16 +141,70 @@ export function StudioPage({
     }
   };
 
-  const handleRegenerate = async () => {
+  const handleConvertStrategy = async () => {
+    if (!chosenCoreStrategy) return;
     setAiError('');
     setRegenerating(true);
     try {
-      await onRegenerate(platform, draft.topic, draft.tone);
+      await onRegenerate({
+        platform,
+        topic: draft.topic || chosenCoreStrategy.title,
+        tone: draft.tone,
+        sourceGoalLabel: activeStrategyObj.goalLabel,
+        sourceStrategyTitle: chosenCoreStrategy.title,
+        sourceStrategyDescription: chosenCoreStrategy.description,
+        targetChannel: chosenCoreStrategy.channel,
+        videoDurationTarget,
+      });
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : '轉換策略生成失敗。');
+    } finally {
+      setRegenerating(false);
+    }
+  };
+
+  const handleRegenerateCurrent = async () => {
+    setAiError('');
+    setRegenerating(true);
+    try {
+      await onRegenerate({
+        platform,
+        topic: draft.topic,
+        tone: draft.tone,
+        sourceGoalLabel: draft.sourceGoalLabel,
+        sourceStrategyTitle: draft.sourceStrategyTitle,
+        videoDurationTarget,
+      });
     } catch (err) {
       setAiError(err instanceof Error ? err.message : '重新生成失敗。');
     } finally {
       setRegenerating(false);
     }
+  };
+
+  const handleCopyAllPlatformsPack = () => {
+    const sections = PLATFORMS.map((p) => {
+      const d = drafts[p];
+      return [
+        `====================`,
+        `【${PLATFORM_META[p].label}】`,
+        `標題：${d.headline}`,
+        '',
+        d.caption,
+        '',
+        `行動呼籲：${d.cta}`,
+        `Hashtag：${d.hashtags.join(' ')}`,
+        '',
+        `短影音腳本（約 ${d.videoScript.durationSec} 秒）`,
+        `開場：${d.videoScript.hook}`,
+        ...d.videoScript.scenes,
+        d.videoScript.voiceoverTip ? `口白／收音提醒：${d.videoScript.voiceoverTip}` : '',
+      ]
+        .filter((line) => line !== undefined)
+        .join('\n');
+    }).join('\n\n');
+
+    void copyText('pack', '三平台完整行銷包', sections);
   };
 
   const fullCopyBundle = [
@@ -115,19 +226,119 @@ export function StudioPage({
         <div>
           <h2 className="text-xl font-bold text-[#0F2744]">行銷內容工作室</h2>
           <p className="mt-1 text-sm text-[#475569]">
-            切換 Instagram、Facebook 與 Threads，直接編輯、一鍵複製貼文或重新生成新版本。
+            將行銷顧問策略直接轉換成 Instagram、Facebook、Threads 貼文與短影音拍攝腳本，支援即時編輯與一鍵複製。
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => copyText('all', `${meta.label} 完整貼文`, fullCopyBundle)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F2744] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#16355C] whitespace-nowrap shrink-0"
-        >
-          {copiedKey === 'all' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-          <span>{copiedKey === 'all' ? '已複製全文' : '複製完整貼文'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleCopyAllPlatformsPack}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F2744] hover:bg-[#F8FAFC] whitespace-nowrap"
+          >
+            {copiedKey === 'pack' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+            <span>{copiedKey === 'pack' ? '已複製三平台包' : '複製三平台行銷包'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => copyText('all', `${meta.label} 完整貼文`, fullCopyBundle)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F2744] px-4 py-2 text-sm font-medium text-white hover:bg-[#16355C] whitespace-nowrap"
+          >
+            {copiedKey === 'all' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+            <span>{copiedKey === 'all' ? '已複製全文' : '複製本篇貼文'}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Strategy-to-Content Converter Panel */}
+      <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#0F2744]">將行銷策略轉換成貼文與短影音腳本</h3>
+          <span className="text-xs text-[#64748B]">
+            先選目標與核心策略，再指定發布平台與影片秒數
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div className="lg:col-span-3">
+            <label htmlFor="conv-goal" className="block text-xs font-medium text-[#334155]">
+              選擇行銷目標
+            </label>
+            <select
+              id="conv-goal"
+              value={strategyGoalId}
+              onChange={(e) => {
+                setStrategyGoalId(e.target.value as MarketingGoalId);
+                setStrategyIdx(0);
+              }}
+              className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm focus:border-[#1F487A] focus:outline-none"
+            >
+              {MARKETING_GOALS.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-5">
+            <label htmlFor="conv-strategy" className="block text-xs font-medium text-[#334155]">
+              選擇要轉換的核心策略
+            </label>
+            <select
+              id="conv-strategy"
+              value={strategyIdx}
+              onChange={(e) => setStrategyIdx(Number(e.target.value))}
+              className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm focus:border-[#1F487A] focus:outline-none"
+            >
+              {activeStrategyObj.coreStrategies.map((cs, i) => (
+                <option key={i} value={i}>
+                  0{i + 1}. {cs.title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-2">
+            <label htmlFor="conv-duration" className="block text-xs font-medium text-[#334155]">
+              短影音目標秒數
+            </label>
+            <select
+              id="conv-duration"
+              value={videoDurationTarget}
+              onChange={(e) => setVideoDurationTarget(Number(e.target.value))}
+              className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm tabular-nums focus:border-[#1F487A] focus:outline-none"
+            >
+              <option value={15}>約 15 秒（節奏快）</option>
+              <option value={20}>約 20 秒（標準）</option>
+              <option value={30}>約 30 秒（完整介紹）</option>
+              <option value={45}>約 45 秒（故事型）</option>
+            </select>
+          </div>
+
+          <div className="flex items-end lg:col-span-2">
+            <button
+              type="button"
+              onClick={handleConvertStrategy}
+              disabled={regenerating || !chosenCoreStrategy}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#0F2744] px-4 py-2 text-sm font-medium text-white hover:bg-[#16355C] disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-4 w-4 ${regenerating ? 'animate-spin' : ''}`} />
+              <span>{regenerating ? '轉換中...' : '轉換成內容'}</span>
+            </button>
+          </div>
+        </div>
+
+        {chosenCoreStrategy ? (
+          <p className="border-t border-[#E2E8F0] pt-3.5 text-xs leading-relaxed text-[#475569]">
+            <strong className="font-semibold text-[#0F2744]">策略內容預覽：</strong>
+            {chosenCoreStrategy.description}
+            <span className="mx-2 text-[#CBD5E1]" aria-hidden="true">·</span>
+            <span>建議管道：{chosenCoreStrategy.channel}</span>
+          </p>
+        ) : null}
+      </section>
 
       {/* Platform Switcher + Topic Controls */}
       <section className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-5">
@@ -154,7 +365,7 @@ export function StudioPage({
         <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
           <div className="md:col-span-5">
             <label htmlFor="studio-topic" className="block text-xs font-medium text-[#334155]">
-              貼文主題方向
+              貼文主題微調
             </label>
             <input
               id="studio-topic"
@@ -180,15 +391,15 @@ export function StudioPage({
             />
           </div>
 
-          <div className="flex items-end gap-2 md:col-span-3">
+          <div className="flex items-end md:col-span-3">
             <button
               type="button"
-              onClick={handleRegenerate}
+              onClick={handleRegenerateCurrent}
               disabled={regenerating}
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#0F2744] bg-white px-4 py-2 text-sm font-medium text-[#0F2744] hover:bg-[#F2F5FA] disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-4 w-4 ${regenerating ? 'animate-spin' : ''}`} />
-              <span>{regenerating ? '生成中...' : '重新生成'}</span>
+              <span>{regenerating ? '生成中...' : '依主題重新生成'}</span>
             </button>
           </div>
         </div>
@@ -215,6 +426,12 @@ export function StudioPage({
               <span>{draft.source === 'sample' ? '範例資料' : 'Gemini AI 產生'}</span>
               <span className="mx-2 text-[#CBD5E1]" aria-hidden="true">·</span>
               <span>更新於 {formatShortDate(draft.updatedAt)}</span>
+              {draft.sourceStrategyTitle ? (
+                <span className="block mt-1 text-[#1F487A]">
+                  轉換自策略：{draft.sourceGoalLabel ? `${draft.sourceGoalLabel} / ` : ''}
+                  {draft.sourceStrategyTitle}
+                </span>
+              ) : null}
             </div>
 
             <div className="flex items-center gap-2">
@@ -399,7 +616,12 @@ export function StudioPage({
                     `建議長度：${draft.videoScript.durationSec} 秒`,
                     `開場：${draft.videoScript.hook}`,
                     ...draft.videoScript.scenes,
-                  ].join('\n'),
+                    draft.videoScript.voiceoverTip
+                      ? `口白／收音提醒：${draft.videoScript.voiceoverTip}`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n'),
                 )
               }
               className="inline-flex items-center gap-1 text-xs font-medium text-[#1F487A] hover:text-[#0F2744] whitespace-nowrap"
@@ -477,8 +699,27 @@ export function StudioPage({
             )}
           </div>
 
-          <div className="border-t border-[#E2E8F0] pt-4 text-xs leading-relaxed text-[#64748B]">
-            小提醒：拍攝火鍋蒸氣時可逆著自然窗光或暖色燈源，並收錄滾湯沸騰的真實聲音，通常比華麗轉場更容易留住觀眾。
+          <div className="border-t border-[#E2E8F0] pt-4">
+            <h4 className="text-xs font-semibold text-[#64748B]">拍攝與口白建議</h4>
+            {isEditing ? (
+              <textarea
+                rows={2}
+                value={draft.videoScript.voiceoverTip ?? ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    videoScript: { ...draft.videoScript, voiceoverTip: e.target.value },
+                  })
+                }
+                placeholder="例如：靠近鍋邊收音保留滾湯聲音，口白放慢念出價格優惠"
+                className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs leading-relaxed focus:border-[#1F487A] focus:outline-none"
+              />
+            ) : (
+              <p className="mt-1.5 text-xs leading-relaxed text-[#475569]">
+                {draft.videoScript.voiceoverTip ||
+                  '拍攝火鍋蒸氣時可逆著自然窗光或暖色燈源，並收錄滾湯沸騰的真實聲音，通常比華麗轉場更容易留住觀眾。'}
+              </p>
+            )}
           </div>
         </section>
       </div>

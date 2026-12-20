@@ -74,8 +74,19 @@ export interface CustomerReview {
   isSample?: boolean;
 }
 
+export interface ReviewTopicInsight {
+  name: string;
+  count: number;
+  sentiment: 'positive' | 'mixed' | 'negative';
+  summary: string;
+  keywords: string[];
+  representativeQuote: string;
+}
+
 export interface ReviewAnalysisSummary {
   summaryText: string;
+  sentimentInsight: string;
+  topics: ReviewTopicInsight[];
   strengths: string[];
   painPoints: string[];
   recommendedActions: string[];
@@ -110,6 +121,8 @@ export interface AdvisorStrategy {
   goalId: MarketingGoalId;
   goalLabel: string;
   headline: string;
+  storeBasisSummary?: string;
+  budgetPreference?: string;
   problemAnalysis: string[];
   storeStrengths: string[];
   marketOpportunities: string[];
@@ -140,6 +153,8 @@ export interface ContentDraft {
   platformLabel: string;
   topic: string;
   tone: string;
+  sourceStrategyTitle?: string;
+  sourceGoalLabel?: string;
   headline: string;
   caption: string;
   hashtags: string[];
@@ -147,6 +162,7 @@ export interface ContentDraft {
     hook: string;
     scenes: string[];
     durationSec: number;
+    voiceoverTip?: string;
   };
   cta: string;
   updatedAt: string;

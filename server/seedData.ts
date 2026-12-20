@@ -199,6 +199,50 @@ export function createSeedWorkspace(aiConfigured: boolean): WorkspaceData {
   const reviewAnalysis: ReviewAnalysisSummary = {
     summaryText:
       '範例資料顯示，顧客對「慢熬金湯雞白湯」、「肉品新鮮度」與「無油煙舒適環境」給予高度肯定，是本店最穩固的口碑護城河；較常出現的猶豫點則集中在「晚餐價格偏中高」與「週五尖峰加湯速度」。',
+    sentimentInsight:
+      '整體情緒偏向正向肯定（好評集中於味覺記憶與空間舒適），中立評論並未否定品質，多數屬於「價格與附餐期待落差」或「尖峰人力節奏」所導致，改善後轉換好評的空間很高。',
+    topics: [
+      {
+        name: '湯底風味',
+        count: 5,
+        sentiment: 'positive',
+        summary: '顧客多次稱讚金湯雞白湯溫潤不口渴、青花椒麻辣麻香順口。',
+        keywords: ['金湯雞白湯', '喝了不口渴', '青花椒麻香'],
+        representativeQuote: '「金湯雞白湯真的非常順口，喝了不會口渴！」',
+      },
+      {
+        name: '肉品與海鮮',
+        count: 4,
+        sentiment: 'positive',
+        summary: 'Prime 牛小排、伊比利松阪豬與可替換的蛤蜊品質備受肯定。',
+        keywords: ['牛小排', '松阪豬', '菜盤換蛤蜊'],
+        representativeQuote: '「伊比利松阪豬煮在雞白湯裡脆嫩超好吃。」',
+      },
+      {
+        name: '環境與排煙',
+        count: 3,
+        sentiment: 'positive',
+        summary: '桌距寬敞且排煙良好，對家庭客與下班聚餐是一大加分項。',
+        keywords: ['不沾味', '桌距寬', '裝潢質感'],
+        representativeQuote: '「店內抽風很強，吃完回家外套幾乎沒有火鍋味。」',
+      },
+      {
+        name: '價格與優惠感',
+        count: 3,
+        sentiment: 'mixed',
+        summary: '平日午間商業鍋 CP 值被肯定，但晚間單點逼近 900 元略顯偏高。',
+        keywords: ['價格偏中高', '商業鍋', '四人優惠'],
+        representativeQuote: '「晚上單點一個人快 900 元，建議推平日四人分享優惠。」',
+      },
+      {
+        name: '服務與尖峰節奏',
+        count: 2,
+        sentiment: 'mixed',
+        summary: '離峰店員非常貼心，但週五晚間 19:00 後加湯與結帳速度偏慢。',
+        keywords: ['店員貼心', '尖峰加湯慢', '結帳塞車'],
+        representativeQuote: '「週五晚上 7 點多加湯等了快 10 分鐘。」',
+      },
+    ],
     strengths: [
       '湯底辨識度高：多位顧客主動提及「喝完不口渴」、「金湯雞白湯溫潤」、「青花椒麻而不燥」。',
       '環境體驗優於同區平均：排煙良好不沾衣味、桌距寬敞適合家庭與商務小聚。',

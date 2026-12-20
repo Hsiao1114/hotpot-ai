@@ -10,7 +10,7 @@ import { OverviewPage } from './pages/OverviewPage';
 import { StoreProfilePage } from './pages/StoreProfilePage';
 import { ReviewsPage } from './pages/ReviewsPage';
 import { MarketPage } from './pages/MarketPage';
-import { AdvisorPage } from './pages/AdvisorPage';
+import { AdvisorPage, type StrategyToStudioPayload } from './pages/AdvisorPage';
 import { StudioPage } from './pages/StudioPage';
 import { api } from './utils/api';
 import type { ParsedCsvReviewRow } from './utils/csv';
@@ -33,6 +33,10 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [isResetting, setIsResetting] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+
+  // Cross-page handoff state
+  const [advisorPrefilledContext, setAdvisorPrefilledContext] = useState('');
+  const [linkedStrategy, setLinkedStrategy] = useState<StrategyToStudioPayload | null>(null);
 
   const showToast = useCallback((type: ToastMessage['type'], text: string) => {
     const id = Date.now();
@@ -87,7 +91,7 @@ export default function App() {
       setWorkspace((prev) =>
         prev ? { ...prev, reviews: [review, ...prev.reviews] } : prev,
       );
-      showToast('success', '已新增顧客評論並更新六大面向統計。');
+      showToast('success', '已新增顧客評論並更新情緒與主題統計。');
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '新增評論失敗。');
     }
@@ -120,7 +124,7 @@ export default function App() {
   const handleAnalyzeReviews = async () => {
     const { reviewAnalysis } = await api.analyzeReviews();
     setWorkspace((prev) => (prev ? { ...prev, reviewAnalysis } : prev));
-    showToast('success', '已完成最新 AI 深度評論分析。');
+    showToast('success', '已完成最新 AI 情緒與主題分析。');
   };
 
   const handleAddCompetitor = async (
@@ -175,8 +179,22 @@ export default function App() {
     showToast('success', '已更新市場觀察與機會摘要。');
   };
 
-  const handleGenerateStrategy = async (goalId: MarketingGoalId, extraContext: string) => {
-    const { strategy } = await api.generateStrategy(goalId, extraContext);
+  const handleUseOpportunityForStrategy = (opportunityText: string) => {
+    setAdvisorPrefilledContext(opportunityText);
+    handleNavigate('advisor');
+    showToast('info', '已將市場機會帶入 AI 行銷顧問，可點擊產生策略。');
+  };
+
+  const handleGenerateStrategy = async (
+    goalId: MarketingGoalId,
+    extraContext: string,
+    options: {
+      budgetPreference: string;
+      includeReviews: boolean;
+      includeMarket: boolean;
+    },
+  ) => {
+    const { strategy } = await api.generateStrategy(goalId, extraContext, options);
     setWorkspace((prev) =>
       prev
         ? {
@@ -189,7 +207,13 @@ export default function App() {
           }
         : prev,
     );
-    showToast('success', '已生成新的 AI 行銷策略。');
+    showToast('success', '已依店家資料生成新的行銷策略。');
+  };
+
+  const handleConvertStrategyToStudio = (payload: StrategyToStudioPayload) => {
+    setLinkedStrategy(payload);
+    handleNavigate('studio');
+    showToast('info', `已帶入策略「${payload.strategyTitle}」，點擊轉換即可產生貼文與腳本。`);
   };
 
   const handleSaveDraft = async (platform: SocialPlatform, draft: ContentDraft) => {
@@ -212,24 +236,29 @@ export default function App() {
     }
   };
 
-  const handleRegenerateContent = async (
-    platform: SocialPlatform,
-    topic: string,
-    tone: string,
-  ) => {
-    const { draft } = await api.regenerateContent({ platform, topic, tone });
+  const handleRegenerateContent = async (payload: {
+    platform: SocialPlatform;
+    topic: string;
+    tone: string;
+    sourceGoalLabel?: string;
+    sourceStrategyTitle?: string;
+    sourceStrategyDescription?: string;
+    targetChannel?: string;
+    videoDurationTarget?: number;
+  }) => {
+    const { draft } = await api.regenerateContent(payload);
     setWorkspace((prev) =>
       prev
         ? {
             ...prev,
             contentDrafts: {
               ...prev.contentDrafts,
-              [platform]: draft,
+              [payload.platform]: draft,
             },
           }
         : prev,
     );
-    showToast('success', `已重新生成 ${draft.platformLabel} 文案。`);
+    showToast('success', `已生成最新 ${draft.platformLabel} 貼文與短影音腳本。`);
   };
 
   const handleConfirmResetDemo = async () => {
@@ -317,27 +346,38 @@ export default function App() {
 
         {activeSection === 'market' ? (
           <MarketPage
+            store={workspace.store}
             competitors={workspace.competitors}
             marketSummary={workspace.marketSummary}
             onAddCompetitor={handleAddCompetitor}
             onUpdateCompetitor={handleUpdateCompetitor}
             onDeleteCompetitor={handleDeleteCompetitor}
             onAnalyzeMarket={handleAnalyzeMarket}
+            onUseOpportunityForStrategy={handleUseOpportunityForStrategy}
           />
         ) : null}
 
         {activeSection === 'advisor' ? (
           <AdvisorPage
+            store={workspace.store}
+            reviewCount={workspace.reviews.length}
+            competitorCount={workspace.competitors.length}
             currentGoalId={workspace.store.currentGoalId}
             strategies={workspace.advisorStrategies}
+            prefilledContext={advisorPrefilledContext}
+            onClearPrefilledContext={() => setAdvisorPrefilledContext('')}
             onGenerateStrategy={handleGenerateStrategy}
-            onNavigate={handleNavigate}
+            onConvertStrategyToStudio={handleConvertStrategyToStudio}
           />
         ) : null}
 
         {activeSection === 'studio' ? (
           <StudioPage
             drafts={workspace.contentDrafts}
+            strategies={workspace.advisorStrategies}
+            currentGoalId={workspace.store.currentGoalId}
+            linkedStrategy={linkedStrategy}
+            onClearLinkedStrategy={() => setLinkedStrategy(null)}
             onSaveDraft={handleSaveDraft}
             onRegenerate={handleRegenerateContent}
             onCopySuccess={(label) => showToast('success', `已複製${label}到剪貼簿。`)}
@@ -345,7 +385,6 @@ export default function App() {
         ) : null}
       </AppShell>
 
-      {/* Inline confirm dialog for resetting sample data */}
       {confirmResetOpen ? (
         <div
           role="dialog"
