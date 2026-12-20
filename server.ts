@@ -3,32 +3,61 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { createSeedWorkspace } from './server/seedData.ts';
+import {
+  buildMissingStoreInfoList,
+  isPlacesApiConfigured,
+  resolveGoogleMapsInput,
+} from './server/googleMaps.ts';
+import { createDemoBusinessWorkspace } from './server/seedData.ts';
 import type {
   AdvisorStrategy,
+  BusinessSummaryItem,
+  BusinessWorkspace,
   Competitor,
   ContentDraft,
   CustomerReview,
   DimensionScores,
+  FieldSource,
   MarketingGoalId,
   MarketSummary,
   MenuItem,
+  MultiBusinessStoreFile,
   ReviewAnalysisSummary,
   SocialPlatform,
   StoreProfile,
-  WorkspaceData,
+  WorkspaceResponse,
 } from './src/types.ts';
-import { MARKETING_GOALS, PLATFORM_META } from './src/types.ts';
+import { createEmptyStoreDraft, MARKETING_GOALS, PLATFORM_META } from './src/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DATA_FILE = path.resolve(DATA_DIR, 'hotpot_store.json');
+const WORKSPACES_DIR = path.resolve(DATA_DIR, 'workspaces');
+const LEGACY_DATA_FILE = path.resolve(DATA_DIR, 'hotpot_store.json');
 
-if (!DATA_FILE.startsWith(DATA_DIR + path.sep)) {
-  throw new Error('Invalid storage path configuration.');
+if (!WORKSPACES_DIR.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Invalid storage directory configuration.');
 }
+
+const VALID_OWNER_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const VALID_FIELD_SOURCES = new Set<FieldSource>(['google_maps', 'user', 'missing']);
+const VALID_GOALS = new Set<MarketingGoalId>([
+  'new_customers',
+  'repeat_visits',
+  'weekday_boost',
+  'signature_push',
+  'group_dining',
+]);
+const VALID_PLATFORMS = new Set<SocialPlatform>(['instagram', 'facebook', 'threads']);
+const VALID_MENU_CATEGORIES = new Set<MenuItem['category']>([
+  '湯底',
+  '肉品',
+  '海鮮',
+  '菜盤配料',
+  '套餐',
+  '飲品甜點',
+]);
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -43,31 +72,27 @@ function isAiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
 }
 
-const VALID_GOALS = new Set<MarketingGoalId>([
-  'new_customers',
-  'repeat_visits',
-  'weekday_boost',
-  'signature_push',
-  'group_dining',
-]);
+function getOwnerScopeId(req: express.Request): string {
+  const raw = req.header('x-hotpot-owner')?.trim() || '';
+  if (raw && VALID_OWNER_RE.test(raw)) return raw;
+  return 'default_workspace';
+}
 
-const VALID_PLATFORMS = new Set<SocialPlatform>(['instagram', 'facebook', 'threads']);
-
-const VALID_MENU_CATEGORIES = new Set<MenuItem['category']>([
-  '湯底',
-  '肉品',
-  '海鮮',
-  '菜盤配料',
-  '套餐',
-  '飲品甜點',
-]);
+function resolveOwnerFilePath(ownerScopeId: string): string {
+  const safeName = `${ownerScopeId}.json`;
+  const target = path.resolve(WORKSPACES_DIR, safeName);
+  if (!target.startsWith(WORKSPACES_DIR + path.sep)) {
+    throw new Error('Invalid workspace file path.');
+  }
+  return target;
+}
 
 function safeString(value: unknown, maxLen = 500): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
 }
 
-function safeStringArray(value: unknown, maxItems = 20, maxLen = 120): string[] {
+function safeStringArray(value: unknown, maxItems = 25, maxLen = 140): string[] {
   if (!Array.isArray(value)) return [];
   return value
     .map((item) => safeString(item, maxLen))
@@ -81,43 +106,263 @@ function safeNumber(value: unknown, fallback: number, min: number, max: number):
   return Math.min(max, Math.max(min, num));
 }
 
+function safeNullableNumber(value: unknown, min: number, max: number): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  return Math.min(max, Math.max(min, num));
+}
+
+function safeSafeHttpUrl(value: unknown, maxLen = 1000): string {
+  const str = safeString(value, maxLen);
+  if (!str) return '';
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-async function readWorkspace(): Promise<WorkspaceData> {
+function sanitizeMenuItems(rawMenu: unknown): MenuItem[] {
+  if (!Array.isArray(rawMenu)) return [];
+  return rawMenu
+    .slice(0, 80)
+    .map((item: unknown) => {
+      const entry = (item ?? {}) as Record<string, unknown>;
+      const cat = safeString(entry.category, 20) as MenuItem['category'];
+      return {
+        id: safeString(entry.id, 60) || makeId('menu'),
+        name: safeString(entry.name, 80),
+        category: VALID_MENU_CATEGORIES.has(cat) ? cat : '套餐',
+        price: safeNumber(entry.price, 0, 0, 99999),
+        highlight: safeString(entry.highlight, 180),
+        isSignature: Boolean(entry.isSignature),
+        isSample: Boolean(entry.isSample),
+      };
+    })
+    .filter((item: MenuItem) => item.name.length > 0);
+}
+
+function sanitizeFieldSources(raw: unknown): Record<string, FieldSource> {
+  const base = createEmptyStoreDraft().fieldSources;
+  if (!raw || typeof raw !== 'object') return base;
+  const out: Record<string, FieldSource> = { ...base };
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && VALID_FIELD_SOURCES.has(v as FieldSource)) {
+      out[k] = v as FieldSource;
+    }
+  }
+  return out;
+}
+
+function normalizeStorePayload(
+  body: Record<string, unknown>,
+  businessId: string,
+  existing?: StoreProfile,
+): StoreProfile {
+  const name = safeString(body.name, 120);
+  if (!name) {
+    throw new Error('請輸入店家名稱。');
+  }
+
+  const goalCandidate = safeString(body.currentGoalId, 40) as MarketingGoalId;
+  const currentGoalId: MarketingGoalId = VALID_GOALS.has(goalCandidate)
+    ? goalCandidate
+    : existing?.currentGoalId ?? 'new_customers';
+
+  const sources = sanitizeFieldSources(body.fieldSources ?? existing?.fieldSources);
+  const now = new Date().toISOString();
+
+  const profile: StoreProfile = {
+    businessId,
+    name,
+    branchName: safeString(body.branchName, 80),
+    address: safeString(body.address, 240),
+    phone: safeString(body.phone, 50),
+    googleMapsUrl: safeSafeHttpUrl(body.googleMapsUrl, 1200),
+    googlePlaceId: safeString(body.googlePlaceId, 160),
+    latitude: safeNullableNumber(body.latitude, -90, 90),
+    longitude: safeNullableNumber(body.longitude, -180, 180),
+    website: safeSafeHttpUrl(body.website, 400),
+    businessHours: safeString(body.businessHours, 300),
+    openingDays: safeStringArray(body.openingDays, 7, 10),
+    closedDays: safeString(body.closedDays, 120),
+    hotpotTypes: safeStringArray(body.hotpotTypes, 12, 40),
+    priceRange: safeString(body.priceRange, 80),
+    googleRating: safeNullableNumber(body.googleRating, 1, 5),
+    googleReviewCount: safeNullableNumber(body.googleReviewCount, 0, 1000000),
+    brandStory: safeString(body.brandStory, 1000),
+    mainProducts: safeStringArray(body.mainProducts, 20, 60),
+    broths: safeStringArray(body.broths, 20, 50),
+    signatureIngredients: safeStringArray(body.signatureIngredients, 20, 60),
+    features: safeStringArray(body.features, 16, 180),
+    brandPositioning: safeString(body.brandPositioning, 400),
+    averageSpend: safeNumber(body.averageSpend, 0, 0, 50000),
+    seatCount: safeNumber(body.seatCount, 0, 0, 2000),
+    targetAudience: safeString(body.targetAudience, 500),
+    currentGoalId,
+    customGoalNote: safeString(body.customGoalNote, 500),
+    menuItems: sanitizeMenuItems(body.menuItems),
+    fieldSources: sources,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+    isSample: Boolean(existing?.isDemo ? existing.isSample : false),
+    isDemo: Boolean(existing?.isDemo),
+  };
+
+  // Reconcile field source accuracy: empty values must remain 'missing'
+  const checks: Array<[string, boolean]> = [
+    ['name', Boolean(profile.name)],
+    ['address', Boolean(profile.address)],
+    ['phone', Boolean(profile.phone)],
+    ['googleMapsUrl', Boolean(profile.googleMapsUrl)],
+    ['googlePlaceId', Boolean(profile.googlePlaceId)],
+    ['coordinates', profile.latitude !== null && profile.longitude !== null],
+    ['website', Boolean(profile.website)],
+    ['businessHours', Boolean(profile.businessHours)],
+    ['openingDays', profile.openingDays.length > 0],
+    ['closedDays', Boolean(profile.closedDays)],
+    ['hotpotTypes', profile.hotpotTypes.length > 0],
+    ['priceRange', Boolean(profile.priceRange)],
+    ['googleRating', profile.googleRating !== null],
+    ['googleReviewCount', profile.googleReviewCount !== null],
+    ['brandStory', Boolean(profile.brandStory)],
+    ['features', profile.features.length > 0],
+    ['mainProducts', profile.mainProducts.length > 0],
+    ['broths', profile.broths.length > 0],
+    ['signatureIngredients', profile.signatureIngredients.length > 0],
+    ['targetAudience', Boolean(profile.targetAudience)],
+    ['brandPositioning', Boolean(profile.brandPositioning)],
+  ];
+  for (const [key, present] of checks) {
+    if (!present) {
+      profile.fieldSources[key] = 'missing';
+    } else if (!profile.fieldSources[key] || profile.fieldSources[key] === 'missing') {
+      profile.fieldSources[key] = 'user';
+    }
+  }
+
+  return profile;
+}
+
+async function readStoreFile(ownerScopeId: string): Promise<MultiBusinessStoreFile> {
+  const filePath = resolveOwnerFilePath(ownerScopeId);
   try {
-    const raw = await fs.readFile(DATA_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as WorkspaceData;
-    parsed.aiConfigured = isAiConfigured();
-    if (parsed.reviewAnalysis) {
-      if (typeof parsed.reviewAnalysis.sentimentInsight !== 'string') {
-        parsed.reviewAnalysis.sentimentInsight = '';
-      }
-      if (!Array.isArray(parsed.reviewAnalysis.topics)) {
-        parsed.reviewAnalysis.topics = [];
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as MultiBusinessStoreFile;
+    if (!Array.isArray(parsed.businesses)) {
+      return { ownerScopeId, currentBusinessId: null, businesses: [] };
+    }
+    return {
+      ownerScopeId,
+      currentBusinessId: parsed.currentBusinessId ?? parsed.businesses[0]?.businessId ?? null,
+      businesses: parsed.businesses,
+    };
+  } catch {
+    // Graceful migration ONLY if default owner has an older user-edited single-store file
+    if (ownerScopeId === 'default_workspace') {
+      try {
+        const legacyRaw = await fs.readFile(LEGACY_DATA_FILE, 'utf-8');
+        const legacy = JSON.parse(legacyRaw) as {
+          store?: { isSample?: boolean; name?: string; [k: string]: unknown };
+          reviews?: Array<Record<string, unknown>>;
+          reviewAnalysis?: ReviewAnalysisSummary | null;
+          competitors?: Array<Record<string, unknown>>;
+          marketSummary?: MarketSummary | null;
+          advisorStrategies?: Partial<Record<MarketingGoalId, AdvisorStrategy>>;
+          contentDrafts?: Partial<Record<SocialPlatform, ContentDraft>>;
+        };
+        if (legacy.store && legacy.store.isSample === false && legacy.store.name) {
+          const businessId = makeId('biz');
+          const migratedStore = normalizeStorePayload(legacy.store, businessId);
+          const migrated: BusinessWorkspace = {
+            businessId,
+            store: migratedStore,
+            reviews: (Array.isArray(legacy.reviews) ? legacy.reviews : []).map((r) => ({
+              ...(r as unknown as CustomerReview),
+              businessId,
+            })),
+            reviewAnalysis: legacy.reviewAnalysis ?? null,
+            competitors: (Array.isArray(legacy.competitors) ? legacy.competitors : []).map((c) => ({
+              ...(c as unknown as Competitor),
+              businessId,
+            })),
+            marketSummary: legacy.marketSummary ?? null,
+            advisorStrategies: legacy.advisorStrategies ?? {},
+            contentDrafts: legacy.contentDrafts ?? {},
+          };
+          const fileData: MultiBusinessStoreFile = {
+            ownerScopeId,
+            currentBusinessId: businessId,
+            businesses: [migrated],
+          };
+          await writeStoreFile(ownerScopeId, fileData);
+          return fileData;
+        }
+      } catch {
+        // No legacy file or unreadable; proceed with clean empty multi-business state
       }
     }
-    return parsed;
-  } catch {
-    const seeded = createSeedWorkspace(isAiConfigured());
-    await writeWorkspace(seeded);
-    return seeded;
+
+    const empty: MultiBusinessStoreFile = {
+      ownerScopeId,
+      currentBusinessId: null,
+      businesses: [],
+    };
+    return empty;
   }
 }
 
-async function writeWorkspace(data: WorkspaceData): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const toSave: WorkspaceData = {
-    ...data,
-    aiConfigured: isAiConfigured(),
-  };
-  const tempPath = path.resolve(DATA_DIR, `hotpot_store.${Date.now()}.tmp`);
-  if (!tempPath.startsWith(DATA_DIR + path.sep)) {
-    throw new Error('Invalid temp storage path.');
+async function writeStoreFile(ownerScopeId: string, data: MultiBusinessStoreFile): Promise<void> {
+  await fs.mkdir(WORKSPACES_DIR, { recursive: true });
+  const target = resolveOwnerFilePath(ownerScopeId);
+  const tempPath = path.resolve(
+    WORKSPACES_DIR,
+    `${ownerScopeId}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`,
+  );
+  if (!tempPath.startsWith(WORKSPACES_DIR + path.sep)) {
+    throw new Error('Invalid temp workspace path.');
   }
-  await fs.writeFile(tempPath, JSON.stringify(toSave, null, 2), 'utf-8');
-  await fs.rename(tempPath, DATA_FILE);
+  await fs.writeFile(tempPath, JSON.stringify(data, null, 2), 'utf-8');
+  await fs.rename(tempPath, target);
+}
+
+function toWorkspaceResponse(data: MultiBusinessStoreFile): WorkspaceResponse {
+  const summaries: BusinessSummaryItem[] = data.businesses.map((b) => ({
+    businessId: b.businessId,
+    name: b.store.name,
+    branchName: b.store.branchName,
+    address: b.store.address,
+    isDemo: Boolean(b.store.isDemo),
+    reviewCount: b.reviews.length,
+    competitorCount: b.competitors.length,
+    updatedAt: b.store.updatedAt,
+  }));
+
+  const currentBusiness =
+    data.businesses.find((b) => b.businessId === data.currentBusinessId) ??
+    data.businesses[0] ??
+    null;
+
+  return {
+    currentBusinessId: currentBusiness?.businessId ?? null,
+    businesses: summaries,
+    currentBusiness,
+    aiConfigured: isAiConfigured(),
+    placesApiConfigured: isPlacesApiConfigured(),
+  };
+}
+
+function findBusinessIndex(data: MultiBusinessStoreFile, businessId: string): number {
+  return data.businesses.findIndex((b) => b.businessId === businessId);
 }
 
 function inferReviewMetadata(content: string, rating: number): {
@@ -135,7 +380,7 @@ function inferReviewMetadata(content: string, rating: number): {
     { key: 'meat', keywords: ['肉', '牛', '豬', '雞', '牛小排', '松阪', '油花', '海鮮', '蛤蜊', '鮮'] },
     { key: 'service', keywords: ['服務', '店員', '加湯', '態度', '結帳', '排隊', '等', '貼心', '巡場'] },
     { key: 'ambiance', keywords: ['環境', '裝潢', '座位', '桌距', '油煙', '味', '氣氛', '安靜', '嬰兒'] },
-    { key: 'price', keywords: ['價', '貴', '便宜', 'cp', '划算', '預算', '貴', '費用', '元', '優惠'] },
+    { key: 'price', keywords: ['價', '貴', '便宜', 'cp', '划算', '預算', '費用', '元', '優惠'] },
   ];
 
   const foundKeywords: string[] = [];
@@ -156,9 +401,49 @@ function inferReviewMetadata(content: string, rating: number): {
   };
 }
 
+function formatStoreContextForAi(store: StoreProfile): string {
+  const missing = buildMissingStoreInfoList(store);
+  const sigMenu = store.menuItems
+    .filter((m) => m.isSignature)
+    .slice(0, 8)
+    .map((m) => `${m.name}（NT$${m.price}）`)
+    .join('、');
+
+  return [
+    `店家名稱：${store.name}${store.branchName ? `（${store.branchName}）` : ''}`,
+    `店家地址：${store.address || '尚未提供'}`,
+    `店家電話：${store.phone || '尚未提供'}`,
+    `官方網站：${store.website || '尚未提供'}`,
+    `營業時間：${store.businessHours || '尚未提供'}`,
+    `每週營業日：${store.openingDays.length > 0 ? store.openingDays.join('、') : '尚未提供'}`,
+    `公休日：${store.closedDays || '尚未提供'}`,
+    `價格區間：${store.priceRange || (store.averageSpend > 0 ? `平均客單 NT$${store.averageSpend}` : '尚未提供')}`,
+    `座位數：${store.seatCount > 0 ? `${store.seatCount} 席` : '尚未提供'}`,
+    `Google 評分與評論數：${
+      store.googleRating !== null
+        ? `${store.googleRating} 星（${store.googleReviewCount !== null ? `${store.googleReviewCount} 則` : '評論數尚未提供'}）`
+        : '尚未提供'
+    }`,
+    `店家類型：${store.hotpotTypes.length > 0 ? store.hotpotTypes.join('、') : '尚未提供'}`,
+    `招牌湯底：${store.broths.length > 0 ? store.broths.join('、') : '尚未提供'}`,
+    `主打商品：${store.mainProducts.length > 0 ? store.mainProducts.join('、') : '尚未提供'}`,
+    `特色食材：${store.signatureIngredients.length > 0 ? store.signatureIngredients.join('、') : '尚未提供'}`,
+    `招牌菜單品項：${sigMenu || (store.menuItems.length > 0 ? store.menuItems.slice(0, 6).map((m) => `${m.name}（NT$${m.price}）`).join('、') : '尚未提供')}`,
+    `店家特色：${store.features.length > 0 ? store.features.join('；') : '尚未提供'}`,
+    `品牌故事：${store.brandStory || '尚未提供'}`,
+    `品牌定位：${store.brandPositioning || '尚未提供'}`,
+    `目標客群：${store.targetAudience || '尚未提供'}`,
+    `目前尚未提供的資料欄位：${missing.length > 0 ? missing.join('、') : '無（資料完整）'}`,
+  ].join('\n');
+}
+
 function parseAiErrorMessage(error: unknown): { status: number; message: string } {
   const rawMessage = error instanceof Error ? error.message : String(error ?? '');
-  if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('403')) {
+  if (
+    rawMessage.includes('API_KEY_INVALID') ||
+    rawMessage.includes('PERMISSION_DENIED') ||
+    rawMessage.includes('403')
+  ) {
     return {
       status: 403,
       message: '無法驗證 Gemini API 金鑰，請在 AI Studio 的 Settings > Secrets 面板確認 GEMINI_API_KEY 設定。',
@@ -181,89 +466,175 @@ app.use(express.json({ limit: '2mb' }));
 
 // Health check
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, aiConfigured: isAiConfigured() });
+  res.json({
+    ok: true,
+    aiConfigured: isAiConfigured(),
+    placesApiConfigured: isPlacesApiConfigured(),
+  });
 });
 
-// Get entire workspace state
-app.get('/api/workspace', async (_req, res) => {
+// Get workspace (all businesses summary + current active business)
+app.get('/api/workspace', async (req, res) => {
   try {
-    const data = await readWorkspace();
-    res.json(data);
+    const ownerScopeId = getOwnerScopeId(req);
+    const data = await readStoreFile(ownerScopeId);
+    res.json(toWorkspaceResponse(data));
   } catch (err) {
     console.error('Failed to read workspace:', err);
-    res.status(500).json({ error: '讀取資料失敗，請重新整理頁面。' });
+    res.status(500).json({ error: '讀取店家資料失敗，請重新整理頁面。' });
   }
 });
 
-// Save store profile
-app.put('/api/store', async (req, res) => {
+// Resolve Google Maps URL / share link / Place ID (free, ToS-compliant, no scraping)
+app.post('/api/google-maps/resolve', async (req, res) => {
   try {
-    const body = req.body ?? {};
-    const name = safeString(body.name, 100);
-    if (!name) {
-      res.status(400).json({ error: '請輸入店家名稱。' });
+    const input = safeString(req.body?.url, 1500);
+    const result = await resolveGoogleMapsInput(input);
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '解析 Google Maps 網址失敗。';
+    res.status(400).json({ error: message });
+  }
+});
+
+// Create a brand new business (from Google Maps import confirmation OR manual creation)
+app.post('/api/businesses', async (req, res) => {
+  try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const businessId = makeId('biz');
+    const store = normalizeStorePayload(body, businessId);
+
+    const newWorkspace: BusinessWorkspace = {
+      businessId,
+      store,
+      reviews: [],
+      reviewAnalysis: null,
+      competitors: [],
+      marketSummary: null,
+      advisorStrategies: {},
+      contentDrafts: {},
+    };
+
+    const data = await readStoreFile(ownerScopeId);
+    data.businesses.push(newWorkspace);
+    data.currentBusinessId = businessId;
+    await writeStoreFile(ownerScopeId, data);
+
+    res.status(201).json(toWorkspaceResponse(data));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '建立店家資料失敗。';
+    res.status(400).json({ error: message });
+  }
+});
+
+// Explicitly opt-in to load a clearly marked demo business workspace
+app.post('/api/businesses/load-demo', async (req, res) => {
+  try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const data = await readStoreFile(ownerScopeId);
+    const existingDemo = data.businesses.find((b) => b.store.isDemo);
+    if (existingDemo) {
+      data.currentBusinessId = existingDemo.businessId;
+    } else {
+      const demo = createDemoBusinessWorkspace();
+      data.businesses.push(demo);
+      data.currentBusinessId = demo.businessId;
+    }
+    await writeStoreFile(ownerScopeId, data);
+    res.json(toWorkspaceResponse(data));
+  } catch (err) {
+    console.error('Failed to load demo business:', err);
+    res.status(500).json({ error: '載入範例店家失敗。' });
+  }
+});
+
+// Switch active business
+app.post('/api/businesses/switch', async (req, res) => {
+  try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.body?.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+    data.currentBusinessId = businessId;
+    await writeStoreFile(ownerScopeId, data);
+    res.json(toWorkspaceResponse(data));
+  } catch (err) {
+    console.error('Failed to switch business:', err);
+    res.status(500).json({ error: '切換店家失敗。' });
+  }
+});
+
+// Delete a business
+app.delete('/api/businesses/:businessId', async (req, res) => {
+  try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const before = data.businesses.length;
+    data.businesses = data.businesses.filter((b) => b.businessId !== businessId);
+    if (data.businesses.length === before) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+    if (data.currentBusinessId === businessId) {
+      data.currentBusinessId = data.businesses[0]?.businessId ?? null;
+    }
+    await writeStoreFile(ownerScopeId, data);
+    res.json(toWorkspaceResponse(data));
+  } catch (err) {
+    console.error('Failed to delete business:', err);
+    res.status(500).json({ error: '刪除店家失敗。' });
+  }
+});
+
+// Update store profile for a specific businessId
+app.put('/api/businesses/:businessId/store', async (req, res) => {
+  try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
       return;
     }
 
-    const goalCandidate = safeString(body.currentGoalId, 40) as MarketingGoalId;
-    const currentGoalId: MarketingGoalId = VALID_GOALS.has(goalCandidate)
-      ? goalCandidate
-      : 'weekday_boost';
+    const updatedStore = normalizeStorePayload(
+      (req.body ?? {}) as Record<string, unknown>,
+      businessId,
+      data.businesses[idx].store,
+    );
+    data.businesses[idx].store = updatedStore;
+    await writeStoreFile(ownerScopeId, data);
 
-    const rawMenu = Array.isArray(body.menuItems) ? body.menuItems : [];
-    const menuItems: MenuItem[] = rawMenu
-      .slice(0, 60)
-      .map((item: unknown) => {
-        const entry = (item ?? {}) as Record<string, unknown>;
-        const cat = safeString(entry.category, 20) as MenuItem['category'];
-        return {
-          id: safeString(entry.id, 60) || makeId('menu'),
-          name: safeString(entry.name, 80),
-          category: VALID_MENU_CATEGORIES.has(cat) ? cat : '套餐',
-          price: safeNumber(entry.price, 0, 0, 99999),
-          highlight: safeString(entry.highlight, 180),
-          isSignature: Boolean(entry.isSignature),
-          isSample: Boolean(entry.isSample),
-        };
-      })
-      .filter((item: MenuItem) => item.name.length > 0);
-
-    const workspace = await readWorkspace();
-    const updatedStore: StoreProfile = {
-      name,
-      branchName: safeString(body.branchName, 60),
-      address: safeString(body.address, 200),
-      phone: safeString(body.phone, 40),
-      businessHours: safeString(body.businessHours, 200),
-      hotpotTypes: safeStringArray(body.hotpotTypes, 12, 40),
-      broths: safeStringArray(body.broths, 20, 40),
-      features: safeStringArray(body.features, 12, 160),
-      averageSpend: safeNumber(body.averageSpend, 0, 0, 20000),
-      seatCount: safeNumber(body.seatCount, 0, 0, 1000),
-      targetAudience: safeString(body.targetAudience, 400),
-      currentGoalId,
-      customGoalNote: safeString(body.customGoalNote, 400),
-      menuItems,
-      updatedAt: new Date().toISOString(),
-      isSample: false,
-    };
-
-    workspace.store = updatedStore;
-    await writeWorkspace(workspace);
-    res.json({ store: updatedStore });
+    res.json(toWorkspaceResponse(data));
   } catch (err) {
-    console.error('Failed to update store:', err);
-    res.status(500).json({ error: '儲存店家資料失敗。' });
+    const message = err instanceof Error ? err.message : '儲存店家資料失敗。';
+    res.status(400).json({ error: message });
   }
 });
 
-// Add single review
-app.post('/api/reviews', async (req, res) => {
+// Add single review to business
+app.post('/api/businesses/:businessId/reviews', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const body = req.body ?? {};
     const content = safeString(body.content, 1500);
     if (!content) {
       res.status(400).json({ error: '請輸入評論內容。' });
+      return;
+    }
+
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
       return;
     }
 
@@ -286,6 +657,7 @@ app.post('/api/reviews', async (req, res) => {
 
     const newReview: CustomerReview = {
       id: makeId('rev'),
+      businessId,
       author,
       source,
       date,
@@ -297,9 +669,8 @@ app.post('/api/reviews', async (req, res) => {
       isSample: false,
     };
 
-    const workspace = await readWorkspace();
-    workspace.reviews = [newReview, ...workspace.reviews];
-    await writeWorkspace(workspace);
+    data.businesses[idx].reviews = [newReview, ...data.businesses[idx].reviews];
+    await writeStoreFile(ownerScopeId, data);
     res.status(201).json({ review: newReview });
   } catch (err) {
     console.error('Failed to add review:', err);
@@ -307,9 +678,11 @@ app.post('/api/reviews', async (req, res) => {
   }
 });
 
-// Bulk import reviews from parsed CSV rows
-app.post('/api/reviews/import-csv', async (req, res) => {
+// Bulk CSV import reviews for business
+app.post('/api/businesses/:businessId/reviews/import-csv', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
     if (rows.length === 0) {
       res.status(400).json({ error: 'CSV 檔案中沒有可匯入的評論資料。' });
@@ -317,6 +690,13 @@ app.post('/api/reviews/import-csv', async (req, res) => {
     }
     if (rows.length > 200) {
       res.status(400).json({ error: '單次 CSV 匯入上限為 200 筆評論。' });
+      return;
+    }
+
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
       return;
     }
 
@@ -336,6 +716,7 @@ app.post('/api/reviews/import-csv', async (req, res) => {
       const inferred = inferReviewMetadata(content, rating);
       imported.push({
         id: makeId('rev'),
+        businessId,
         author,
         source,
         date,
@@ -353,9 +734,8 @@ app.post('/api/reviews/import-csv', async (req, res) => {
       return;
     }
 
-    const workspace = await readWorkspace();
-    workspace.reviews = [...imported, ...workspace.reviews];
-    await writeWorkspace(workspace);
+    data.businesses[idx].reviews = [...imported, ...data.businesses[idx].reviews];
+    await writeStoreFile(ownerScopeId, data);
     res.status(201).json({ importedCount: imported.length, reviews: imported });
   } catch (err) {
     console.error('Failed to import CSV reviews:', err);
@@ -364,17 +744,25 @@ app.post('/api/reviews/import-csv', async (req, res) => {
 });
 
 // Delete review
-app.delete('/api/reviews/:id', async (req, res) => {
+app.delete('/api/businesses/:businessId/reviews/:id', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const id = safeString(req.params.id, 80);
-    const workspace = await readWorkspace();
-    const before = workspace.reviews.length;
-    workspace.reviews = workspace.reviews.filter((r) => r.id !== id);
-    if (workspace.reviews.length === before) {
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
+    const before = data.businesses[idx].reviews.length;
+    data.businesses[idx].reviews = data.businesses[idx].reviews.filter((r) => r.id !== id);
+    if (data.businesses[idx].reviews.length === before) {
       res.status(404).json({ error: '找不到指定的評論。' });
       return;
     }
-    await writeWorkspace(workspace);
+    await writeStoreFile(ownerScopeId, data);
     res.json({ ok: true });
   } catch (err) {
     console.error('Failed to delete review:', err);
@@ -382,24 +770,33 @@ app.delete('/api/reviews/:id', async (req, res) => {
   }
 });
 
-// AI Analyze reviews across 6 dimensions
-app.post('/api/reviews/analyze', async (_req, res) => {
+// AI Analyze reviews (scoped strictly to businessId)
+app.post('/api/businesses/:businessId/reviews/analyze', async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
-      error: '尚未設定 GEMINI_API_KEY，無法呼叫 AI 深度評論分析。目前仍可查看系統依評論資料計算的統計分數與既有範例分析。請在 AI Studio 的 Settings > Secrets 面板加入金鑰後再試。',
+      error: '尚未設定 GEMINI_API_KEY，無法呼叫 AI 深度評論分析。請在 AI Studio 的 Settings > Secrets 面板加入金鑰後再試。',
     });
     return;
   }
 
   try {
-    const workspace = await readWorkspace();
-    if (workspace.reviews.length === 0) {
-      res.status(400).json({ error: '目前沒有評論可供分析，請先新增或匯入評論。' });
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
       return;
     }
 
-    const reviewSnippet = workspace.reviews
+    const biz = data.businesses[idx];
+    if (biz.reviews.length === 0) {
+      res.status(400).json({ error: '此店家目前沒有評論可供分析，請先新增或匯入評論。' });
+      return;
+    }
+
+    const reviewSnippet = biz.reviews
       .slice(0, 40)
       .map((r, i) => `${i + 1}. [${r.rating}星][${r.date}] ${r.content}`)
       .join('\n');
@@ -408,25 +805,24 @@ app.post('/api/reviews/analyze', async (_req, res) => {
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位資深台灣火鍋店餐飲營運顧問，請全部使用繁體中文回答，語氣清楚務實、讓不懂科技的火鍋店老闆也能馬上照做。分析需涵蓋整體情緒脈絡、主題聚類（湯底、肉品、服務、環境、價格、附餐回訪等）以及六大面向表現。',
-      input: `店家名稱：${workspace.store.name}（${workspace.store.branchName}）\n請根據以下顧客評論產出情緒與主題分析報告：\n${reviewSnippet}`,
+        '你是一位資深台灣火鍋店餐飲營運顧問，請全部使用繁體中文回答。只能根據以下這家店提供的真實評論分析，切勿引用其他店家或編造未出現的評論。',
+      input: `店家：${biz.store.name}${biz.store.branchName ? `（${biz.store.branchName}）` : ''}\n評論資料：\n${reviewSnippet}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
         schema: {
           type: 'object',
           properties: {
-            summaryText: { type: 'string', description: '2 到 3 句的整體評論總結' },
-            sentimentInsight: { type: 'string', description: '說明正、中、負評情緒成因與轉換空間' },
+            summaryText: { type: 'string' },
+            sentimentInsight: { type: 'string' },
             topics: {
               type: 'array',
-              description: '3 到 6 個最常出現的評論主題',
               items: {
                 type: 'object',
                 properties: {
                   name: { type: 'string' },
                   count: { type: 'integer' },
-                  sentiment: { type: 'string', description: 'positive, mixed, or negative' },
+                  sentiment: { type: 'string' },
                   summary: { type: 'string' },
                   keywords: { type: 'array', items: { type: 'string' } },
                   representativeQuote: { type: 'string' },
@@ -434,21 +830,9 @@ app.post('/api/reviews/analyze', async (_req, res) => {
                 required: ['name', 'count', 'sentiment', 'summary', 'keywords', 'representativeQuote'],
               },
             },
-            strengths: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '3 到 4 點顧客最滿意的優勢',
-            },
-            painPoints: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '3 到 4 點需要改善的問題或價格/服務猶豫點',
-            },
-            recommendedActions: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '3 到 4 點立即可執行的改善或行銷動作',
-            },
+            strengths: { type: 'array', items: { type: 'string' } },
+            painPoints: { type: 'array', items: { type: 'string' } },
+            recommendedActions: { type: 'array', items: { type: 'string' } },
           },
           required: ['summaryText', 'sentimentInsight', 'topics', 'strengths', 'painPoints', 'recommendedActions'],
         },
@@ -456,9 +840,7 @@ app.post('/api/reviews/analyze', async (_req, res) => {
     });
 
     const rawJson = interaction.output_text?.trim();
-    if (!rawJson) {
-      throw new Error('Empty model response');
-    }
+    if (!rawJson) throw new Error('Empty model response');
     const parsed = JSON.parse(rawJson) as {
       summaryText: string;
       sentimentInsight?: string;
@@ -475,25 +857,18 @@ app.post('/api/reviews/analyze', async (_req, res) => {
       recommendedActions: string[];
     };
 
-    const normalizedTopics = (Array.isArray(parsed.topics) ? parsed.topics : [])
-      .slice(0, 6)
-      .map((t) => {
-        const sent =
-          t?.sentiment === 'positive' || t?.sentiment === 'negative' ? t.sentiment : 'mixed';
-        return {
-          name: safeString(t?.name, 40) || '其他討論',
-          count: Math.round(safeNumber(t?.count, 1, 1, workspace.reviews.length)),
-          sentiment: sent as 'positive' | 'mixed' | 'negative',
-          summary: safeString(t?.summary, 200),
-          keywords: safeStringArray(t?.keywords, 5, 24),
-          representativeQuote: safeString(t?.representativeQuote, 140),
-        };
-      });
-
     const summary: ReviewAnalysisSummary = {
       summaryText: safeString(parsed.summaryText, 600),
       sentimentInsight: safeString(parsed.sentimentInsight, 400),
-      topics: normalizedTopics,
+      topics: (Array.isArray(parsed.topics) ? parsed.topics : []).slice(0, 6).map((t) => ({
+        name: safeString(t?.name, 40) || '其他討論',
+        count: Math.round(safeNumber(t?.count, 1, 1, biz.reviews.length)),
+        sentiment:
+          t?.sentiment === 'positive' || t?.sentiment === 'negative' ? t.sentiment : 'mixed',
+        summary: safeString(t?.summary, 200),
+        keywords: safeStringArray(t?.keywords, 5, 24),
+        representativeQuote: safeString(t?.representativeQuote, 140),
+      })),
       strengths: safeStringArray(parsed.strengths, 5, 220),
       painPoints: safeStringArray(parsed.painPoints, 5, 220),
       recommendedActions: safeStringArray(parsed.recommendedActions, 5, 220),
@@ -501,8 +876,8 @@ app.post('/api/reviews/analyze', async (_req, res) => {
       source: 'ai',
     };
 
-    workspace.reviewAnalysis = summary;
-    await writeWorkspace(workspace);
+    biz.reviewAnalysis = summary;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ reviewAnalysis: summary });
   } catch (err) {
     console.error('Review analysis error:', err);
@@ -511,9 +886,11 @@ app.post('/api/reviews/analyze', async (_req, res) => {
   }
 });
 
-// Competitor CRUD
-app.post('/api/competitors', async (req, res) => {
+// Competitor CRUD scoped to businessId
+app.post('/api/businesses/:businessId/competitors', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const body = req.body ?? {};
     const name = safeString(body.name, 80);
     if (!name) {
@@ -521,8 +898,16 @@ app.post('/api/competitors', async (req, res) => {
       return;
     }
 
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
     const competitor: Competitor = {
       id: makeId('comp'),
+      businessId,
       name,
       district: safeString(body.district, 80),
       hotpotStyle: safeString(body.hotpotStyle, 60),
@@ -535,9 +920,8 @@ app.post('/api/competitors', async (req, res) => {
       isSample: false,
     };
 
-    const workspace = await readWorkspace();
-    workspace.competitors = [competitor, ...workspace.competitors];
-    await writeWorkspace(workspace);
+    data.businesses[idx].competitors = [competitor, ...data.businesses[idx].competitors];
+    await writeStoreFile(ownerScopeId, data);
     res.status(201).json({ competitor });
   } catch (err) {
     console.error('Failed to add competitor:', err);
@@ -545,8 +929,10 @@ app.post('/api/competitors', async (req, res) => {
   }
 });
 
-app.put('/api/competitors/:id', async (req, res) => {
+app.put('/api/businesses/:businessId/competitors/:id', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const id = safeString(req.params.id, 80);
     const body = req.body ?? {};
     const name = safeString(body.name, 80);
@@ -555,15 +941,22 @@ app.put('/api/competitors/:id', async (req, res) => {
       return;
     }
 
-    const workspace = await readWorkspace();
-    const index = workspace.competitors.findIndex((c) => c.id === id);
-    if (index === -1) {
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
+    const compIdx = data.businesses[idx].competitors.findIndex((c) => c.id === id);
+    if (compIdx === -1) {
       res.status(404).json({ error: '找不到指定的競品資料。' });
       return;
     }
 
     const updated: Competitor = {
       id,
+      businessId,
       name,
       district: safeString(body.district, 80),
       hotpotStyle: safeString(body.hotpotStyle, 60),
@@ -576,8 +969,8 @@ app.put('/api/competitors/:id', async (req, res) => {
       isSample: false,
     };
 
-    workspace.competitors[index] = updated;
-    await writeWorkspace(workspace);
+    data.businesses[idx].competitors[compIdx] = updated;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ competitor: updated });
   } catch (err) {
     console.error('Failed to update competitor:', err);
@@ -585,17 +978,25 @@ app.put('/api/competitors/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/competitors/:id', async (req, res) => {
+app.delete('/api/businesses/:businessId/competitors/:id', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const id = safeString(req.params.id, 80);
-    const workspace = await readWorkspace();
-    const before = workspace.competitors.length;
-    workspace.competitors = workspace.competitors.filter((c) => c.id !== id);
-    if (workspace.competitors.length === before) {
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
+    const before = data.businesses[idx].competitors.length;
+    data.businesses[idx].competitors = data.businesses[idx].competitors.filter((c) => c.id !== id);
+    if (data.businesses[idx].competitors.length === before) {
       res.status(404).json({ error: '找不到指定的競品資料。' });
       return;
     }
-    await writeWorkspace(workspace);
+    await writeStoreFile(ownerScopeId, data);
     res.json({ ok: true });
   } catch (err) {
     console.error('Failed to delete competitor:', err);
@@ -603,27 +1004,36 @@ app.delete('/api/competitors/:id', async (req, res) => {
   }
 });
 
-// AI Market Summary generation (based strictly on user-entered competitors)
-app.post('/api/market/analyze', async (_req, res) => {
+// AI Market analysis scoped strictly to businessId
+app.post('/api/businesses/:businessId/market/analyze', async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
-      error: '尚未設定 GEMINI_API_KEY，無法使用 AI 整理市場觀察。您可以繼續新增或編輯競品資料，或在 Settings > Secrets 設定金鑰。',
+      error: '尚未設定 GEMINI_API_KEY，無法使用 AI 整理市場觀察。',
     });
     return;
   }
 
   try {
-    const workspace = await readWorkspace();
-    if (workspace.competitors.length === 0) {
-      res.status(400).json({ error: '請先至少新增一家競爭店家資料。' });
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
       return;
     }
 
-    const compText = workspace.competitors
+    const biz = data.businesses[idx];
+    if (biz.competitors.length === 0) {
+      res.status(400).json({ error: '此店家尚未新增任何競品資料。' });
+      return;
+    }
+
+    const compText = biz.competitors
       .map(
         (c, i) =>
-          `${i + 1}. ${c.name}（${c.district}）｜型態：${c.hotpotStyle}｜價格：${c.priceRange}｜特色：${c.specialty}｜主打：${c.keyProducts}｜促銷：${c.promotions}｜備註：${c.notes}`,
+          `${i + 1}. ${c.name}（${c.district || '地區尚未提供'}）｜型態：${c.hotpotStyle || '未填'}｜價格：${c.priceRange || '未填'}｜特色：${c.specialty || '未填'}｜主打：${c.keyProducts || '未填'}｜促銷：${c.promotions || '無'}｜備註：${c.notes || '無'}`,
       )
       .join('\n');
 
@@ -631,8 +1041,8 @@ app.post('/api/market/analyze', async (_req, res) => {
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位台灣火鍋產業市場策略顧問，只能根據老闆提供的「本店資料」與「手動輸入的競品資料」進行客觀整理，切勿捏造即時網路爬蟲數據。請全程使用繁體中文。',
-      input: `本店：${workspace.store.name}，均消 NT$${workspace.store.averageSpend}，特色：${workspace.store.features.join('；')}\n競品清單：\n${compText}`,
+        '你是一位台灣火鍋產業市場策略顧問，只能根據「目前選擇的店家資料」與「手動輸入的競品資料」進行客觀整理，切勿捏造即時爬蟲數據或未提供的本店特色。請全程使用繁體中文。',
+      input: `${formatStoreContextForAi(biz.store)}\n\n競品清單：\n${compText}`,
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -667,8 +1077,8 @@ app.post('/api/market/analyze', async (_req, res) => {
       source: 'ai',
     };
 
-    workspace.marketSummary = summary;
-    await writeWorkspace(workspace);
+    biz.marketSummary = summary;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ marketSummary: summary });
   } catch (err) {
     console.error('Market analysis error:', err);
@@ -677,75 +1087,75 @@ app.post('/api/market/analyze', async (_req, res) => {
   }
 });
 
-// AI Marketing Advisor generation
-app.post('/api/advisor/generate', async (req, res) => {
+// AI Marketing Advisor scoped strictly to businessId
+app.post('/api/businesses/:businessId/advisor/generate', async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
-      error: '尚未設定 GEMINI_API_KEY，無法即時生成新的 AI 行銷策略。您可以先檢視各目標的範例策略，或在 Settings > Secrets 設定金鑰後重新產生。',
+      error: '尚未設定 GEMINI_API_KEY，無法即時生成新的 AI 行銷策略。',
     });
     return;
   }
 
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
+    const biz = data.businesses[idx];
     const goalId = safeString(req.body?.goalId, 40) as MarketingGoalId;
     if (!VALID_GOALS.has(goalId)) {
       res.status(400).json({ error: '請選擇有效的行銷目標。' });
       return;
     }
+
     const extraContext = safeString(req.body?.extraContext, 500);
     const budgetPreference = safeString(req.body?.budgetPreference, 80) || '低成本優先（免大型廣告預算）';
     const includeReviews = req.body?.includeReviews !== false;
     const includeMarket = req.body?.includeMarket !== false;
     const goalInfo = MARKETING_GOALS.find((g) => g.id === goalId);
-    const workspace = await readWorkspace();
-
-    const signatureMenu = workspace.store.menuItems
-      .filter((m) => m.isSignature)
-      .slice(0, 6)
-      .map((m) => `${m.name}（NT$${m.price}）`)
-      .join('、');
+    const missingFields = buildMissingStoreInfoList(biz.store);
 
     const compSummary = includeMarket
-      ? workspace.competitors
+      ? biz.competitors
           .slice(0, 8)
-          .map((c) => `${c.name}（${c.priceRange}，特色：${c.specialty || '無'}，促銷：${c.promotions || '無'}）`)
+          .map((c) => `${c.name}（${c.priceRange || '價格未填'}，特色：${c.specialty || '未填'}，促銷：${c.promotions || '無'}）`)
           .join('；')
       : '';
 
     const reviewBrief = includeReviews
-      ? workspace.reviews
+      ? biz.reviews
           .slice(0, 12)
           .map((r) => `[${r.rating}星] ${r.content.slice(0, 90)}`)
           .join('\n')
       : '';
 
     const basisParts = [
-      `${workspace.store.name}（均消 NT$${workspace.store.averageSpend}／${workspace.store.seatCount} 席）`,
-      `湯底 ${workspace.store.broths.length} 種`,
-      signatureMenu ? `招牌品項 ${workspace.store.menuItems.filter((m) => m.isSignature).length} 項` : '',
-      includeReviews ? `評論 ${workspace.reviews.length} 則` : '',
-      includeMarket ? `競品 ${workspace.competitors.length} 家` : '',
+      `${biz.store.name}${biz.store.branchName ? `（${biz.store.branchName}）` : ''}`,
+      biz.store.averageSpend > 0 ? `均消 NT$${biz.store.averageSpend}` : '',
+      biz.store.broths.length > 0 ? `湯底 ${biz.store.broths.length} 種` : '',
+      includeReviews ? `評論 ${biz.reviews.length} 則` : '',
+      includeMarket ? `競品 ${biz.competitors.length} 家` : '',
     ].filter(Boolean);
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位專精台灣火鍋店的資深行銷顧問，請嚴格根據老闆提供的「店家實際資料」（菜色、價格、客群、營業時間與已選評論/競品）提出可執行的繁體中文行銷策略。切勿套用空泛口號，每個策略都要具體提及本店湯底或菜單亮點。',
+        '你是一位專精台灣火鍋店的資深行銷顧問，請全部使用繁體中文。你必須嚴格只使用本次提供的「目前店家資料」提出策略，絕對不可虛構店名、地址、湯底、營業時間、價格或顧客評論。若資料欄位標示為「尚未提供」，請在 missingInfoNotes 清楚列出並建議老闆補充，切勿自行編造內容！',
       input: [
         `行銷目標：${goalInfo?.label ?? goalId}（${goalInfo?.description ?? ''}）`,
         `預算條件：${budgetPreference}`,
-        `本店資料：${workspace.store.name}（${workspace.store.branchName}），地址 ${workspace.store.address}，營業時間 ${workspace.store.businessHours}，均消 NT$${workspace.store.averageSpend}，座位 ${workspace.store.seatCount} 席`,
-        `火鍋型態：${workspace.store.hotpotTypes.join('、')}`,
-        `主打湯底：${workspace.store.broths.join('、')}`,
-        `招牌菜單：${signatureMenu || '尚未標記招牌'}`,
-        `店家特色：${workspace.store.features.join('；')}`,
-        `目標客群：${workspace.store.targetAudience}`,
-        `補充條件：${extraContext || workspace.store.customGoalNote || '無'}`,
-        includeMarket ? `手動輸入競品：${compSummary || '尚無'}` : '本次未納入競品比較資料',
-        includeReviews ? `顧客評論摘要：\n${reviewBrief || '尚無'}` : '本次未納入顧客評論資料',
-      ].join('\n'),
+        formatStoreContextForAi(biz.store),
+        `補充條件：${extraContext || biz.store.customGoalNote || '無'}`,
+        includeMarket ? `手動輸入競品：${compSummary || '尚無競品資料'}` : '本次未納入競品比較資料',
+        includeReviews ? `顧客評論資料：\n${reviewBrief || '尚無顧客評論資料'}` : '本次未納入顧客評論資料',
+      ].join('\n\n'),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -753,6 +1163,7 @@ app.post('/api/advisor/generate', async (req, res) => {
           type: 'object',
           properties: {
             headline: { type: 'string' },
+            missingInfoNotes: { type: 'array', items: { type: 'string' } },
             problemAnalysis: { type: 'array', items: { type: 'string' } },
             storeStrengths: { type: 'array', items: { type: 'string' } },
             marketOpportunities: { type: 'array', items: { type: 'string' } },
@@ -798,6 +1209,7 @@ app.post('/api/advisor/generate', async (req, res) => {
           },
           required: [
             'headline',
+            'missingInfoNotes',
             'problemAnalysis',
             'storeStrengths',
             'marketOpportunities',
@@ -813,12 +1225,21 @@ app.post('/api/advisor/generate', async (req, res) => {
     if (!rawJson) throw new Error('Empty model response');
     const parsed = JSON.parse(rawJson) as Partial<AdvisorStrategy>;
 
+    const aiMissing = safeStringArray(parsed.missingInfoNotes, 6, 160);
+    const mergedMissingNotes =
+      aiMissing.length > 0
+        ? aiMissing
+        : missingFields.length > 0
+          ? [`以下欄位目前尚未提供，建議補充以提升策略精準度：${missingFields.join('、')}。`]
+          : [];
+
     const strategy: AdvisorStrategy = {
       goalId,
       goalLabel: goalInfo?.label ?? goalId,
       headline: safeString(parsed.headline, 200),
       storeBasisSummary: basisParts.join(' · '),
       budgetPreference,
+      missingInfoNotes: mergedMissingNotes,
       problemAnalysis: safeStringArray(parsed.problemAnalysis, 5, 220),
       storeStrengths: safeStringArray(parsed.storeStrengths, 5, 220),
       marketOpportunities: safeStringArray(parsed.marketOpportunities, 5, 220),
@@ -848,9 +1269,9 @@ app.post('/api/advisor/generate', async (req, res) => {
       source: 'ai',
     };
 
-    workspace.advisorStrategies[goalId] = strategy;
-    workspace.store.currentGoalId = goalId;
-    await writeWorkspace(workspace);
+    biz.advisorStrategies[goalId] = strategy;
+    biz.store.currentGoalId = goalId;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ strategy });
   } catch (err) {
     console.error('Advisor generate error:', err);
@@ -859,44 +1280,53 @@ app.post('/api/advisor/generate', async (req, res) => {
   }
 });
 
-// Save edited content draft
-app.put('/api/content/:platform', async (req, res) => {
+// Save edited content draft scoped to businessId
+app.put('/api/businesses/:businessId/content/:platform', async (req, res) => {
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
     const platform = safeString(req.params.platform, 20) as SocialPlatform;
     if (!VALID_PLATFORMS.has(platform)) {
       res.status(400).json({ error: '無效的社群平台。' });
       return;
     }
 
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
     const body = req.body ?? {};
-    const workspace = await readWorkspace();
-    const existing = workspace.contentDrafts[platform];
+    const existing = data.businesses[idx].contentDrafts[platform];
 
     const updated: ContentDraft = {
       platform,
       platformLabel: PLATFORM_META[platform].label,
-      topic: safeString(body.topic, 160) || existing.topic,
-      tone: safeString(body.tone, 80) || existing.tone,
-      sourceStrategyTitle: safeString(body.sourceStrategyTitle, 140) || existing.sourceStrategyTitle,
-      sourceGoalLabel: safeString(body.sourceGoalLabel, 80) || existing.sourceGoalLabel,
+      topic: safeString(body.topic, 160) || existing?.topic || '',
+      tone: safeString(body.tone, 80) || existing?.tone || '親切有溫度',
+      sourceStrategyTitle: safeString(body.sourceStrategyTitle, 140) || existing?.sourceStrategyTitle,
+      sourceGoalLabel: safeString(body.sourceGoalLabel, 80) || existing?.sourceGoalLabel,
       headline: safeString(body.headline, 220),
       caption: safeString(body.caption, 2500),
       hashtags: safeStringArray(body.hashtags, 20, 40).map((tag) =>
         tag.startsWith('#') ? tag : `#${tag}`,
       ),
       videoScript: {
-        durationSec: Math.round(safeNumber(body.videoScript?.durationSec, 15, 5, 180)),
+        durationSec: Math.round(safeNumber(body.videoScript?.durationSec, 20, 5, 180)),
         hook: safeString(body.videoScript?.hook, 300),
         scenes: safeStringArray(body.videoScript?.scenes, 8, 250),
-        voiceoverTip: safeString(body.videoScript?.voiceoverTip, 260) || existing.videoScript?.voiceoverTip,
+        voiceoverTip: safeString(body.videoScript?.voiceoverTip, 260),
       },
       cta: safeString(body.cta, 260),
+      missingInfoNote: safeString(body.missingInfoNote, 300) || existing?.missingInfoNote,
       updatedAt: new Date().toISOString(),
-      source: existing.source,
+      source: existing?.source ?? 'user',
     };
 
-    workspace.contentDrafts[platform] = updated;
-    await writeWorkspace(workspace);
+    data.businesses[idx].contentDrafts[platform] = updated;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ draft: updated });
   } catch (err) {
     console.error('Failed to save content draft:', err);
@@ -904,17 +1334,27 @@ app.put('/api/content/:platform', async (req, res) => {
   }
 });
 
-// Regenerate social content draft with Gemini
-app.post('/api/content/regenerate', async (req, res) => {
+// Regenerate social content draft & video script scoped strictly to businessId
+app.post('/api/businesses/:businessId/content/regenerate', async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
-      error: '尚未設定 GEMINI_API_KEY，無法呼叫 AI 重新生成貼文。您仍可直接編輯、複製與儲存目前文案，或在 Settings > Secrets 設定金鑰後重新生成。',
+      error: '尚未設定 GEMINI_API_KEY，無法呼叫 AI 重新生成貼文。您仍可直接手動編輯與複製內容。',
     });
     return;
   }
 
   try {
+    const ownerScopeId = getOwnerScopeId(req);
+    const businessId = safeString(req.params.businessId, 80);
+    const data = await readStoreFile(ownerScopeId);
+    const idx = findBusinessIndex(data, businessId);
+    if (idx === -1) {
+      res.status(404).json({ error: '找不到指定的店家資料。' });
+      return;
+    }
+
+    const biz = data.businesses[idx];
     const platform = safeString(req.body?.platform, 20) as SocialPlatform;
     if (!VALID_PLATFORMS.has(platform)) {
       res.status(400).json({ error: '無效的社群平台。' });
@@ -929,8 +1369,8 @@ app.post('/api/content/regenerate', async (req, res) => {
     const targetChannel = safeString(req.body?.targetChannel, 120);
     const videoDurationTarget = Math.round(safeNumber(req.body?.videoDurationTarget, 20, 10, 60));
 
-    const workspace = await readWorkspace();
     const meta = PLATFORM_META[platform];
+    const missingFields = buildMissingStoreInfoList(biz.store);
 
     const strategyBlock = sourceStrategyTitle
       ? [
@@ -948,22 +1388,17 @@ app.post('/api/content/regenerate', async (req, res) => {
       model: 'gemini-helium',
       store: false,
       system_instruction:
-        '你是一位擅長經營台灣餐飲社群的文案總監，請將行銷策略精準轉換成自然道地的繁體中文「社群貼文」與「手機直拍短影音腳本」，切勿過度誇大或寫出虛假評價。',
+        '你是一位擅長經營台灣餐飲社群的文案總監。只能依據本次提供的「目前店家資料」撰寫自然的繁體中文社群貼文與手機直拍短影音腳本。絕對不可編造未提供的地址、電話、營業時間、招牌湯底或顧客評論；若關鍵資訊不足，請於文案保留占位提示或寫入 missingInfoNote 提醒老闆補充。',
       input: [
         `發布平台：${meta.label}（${meta.audienceHint}）`,
-        `店家：${workspace.store.name}（${workspace.store.branchName}）`,
-        `地址：${workspace.store.address}`,
-        `電話：${workspace.store.phone}`,
-        `主打湯底：${workspace.store.broths.join('、')}`,
-        `店家特色：${workspace.store.features.join('；')}`,
-        `目標客群：${workspace.store.targetAudience}`,
+        formatStoreContextForAi(biz.store),
         strategyBlock,
-        `貼文主題補充：${topic || sourceStrategyTitle || '推廣招牌湯底與平日優惠'}`,
+        `貼文主題：${topic || sourceStrategyTitle || `介紹 ${biz.store.name}`}`,
         `語氣風格：${tone || '親切有溫度、讓客人一眼想訂位'}`,
         `短影音建議目標秒數：約 ${videoDurationTarget} 秒`,
       ]
         .filter(Boolean)
-        .join('\n'),
+        .join('\n\n'),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -984,8 +1419,9 @@ app.post('/api/content/regenerate', async (req, res) => {
               required: ['durationSec', 'hook', 'scenes', 'voiceoverTip'],
             },
             cta: { type: 'string' },
+            missingInfoNote: { type: 'string' },
           },
-          required: ['headline', 'caption', 'hashtags', 'videoScript', 'cta'],
+          required: ['headline', 'caption', 'hashtags', 'videoScript', 'cta', 'missingInfoNote'],
         },
       },
     });
@@ -998,13 +1434,14 @@ app.post('/api/content/regenerate', async (req, res) => {
       hashtags: string[];
       videoScript: { durationSec: number; hook: string; scenes: string[]; voiceoverTip?: string };
       cta: string;
+      missingInfoNote?: string;
     };
 
     const draft: ContentDraft = {
       platform,
       platformLabel: meta.label,
-      topic: topic || sourceStrategyTitle || workspace.contentDrafts[platform].topic,
-      tone: tone || workspace.contentDrafts[platform].tone,
+      topic: topic || sourceStrategyTitle || `介紹 ${biz.store.name}`,
+      tone: tone || '親切有溫度',
       sourceStrategyTitle: sourceStrategyTitle || undefined,
       sourceGoalLabel: sourceGoalLabel || undefined,
       headline: safeString(parsed.headline, 220),
@@ -1021,29 +1458,22 @@ app.post('/api/content/regenerate', async (req, res) => {
         voiceoverTip: safeString(parsed.videoScript?.voiceoverTip, 260),
       },
       cta: safeString(parsed.cta, 260),
+      missingInfoNote:
+        safeString(parsed.missingInfoNote, 300) ||
+        (missingFields.length > 0
+          ? `目前尚未提供：${missingFields.join('、')}，發布前建議補充確認。`
+          : ''),
       updatedAt: new Date().toISOString(),
       source: 'ai',
     };
 
-    workspace.contentDrafts[platform] = draft;
-    await writeWorkspace(workspace);
+    biz.contentDrafts[platform] = draft;
+    await writeStoreFile(ownerScopeId, data);
     res.json({ draft });
   } catch (err) {
     console.error('Content regenerate error:', err);
     const info = parseAiErrorMessage(err);
     res.status(info.status).json({ error: info.message });
-  }
-});
-
-// Reset to sample data
-app.post('/api/reset-demo', async (_req, res) => {
-  try {
-    const seeded = createSeedWorkspace(isAiConfigured());
-    await writeWorkspace(seeded);
-    res.json(seeded);
-  } catch (err) {
-    console.error('Failed to reset demo:', err);
-    res.status(500).json({ error: '重置範例資料失敗。' });
   }
 });
 

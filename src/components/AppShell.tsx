@@ -8,9 +8,9 @@ import {
   PenSquare,
   Menu,
   X,
-  RotateCcw,
+  Plus,
 } from 'lucide-react';
-import type { NavSection } from '../types';
+import type { BusinessSummaryItem, NavSection } from '../types';
 
 const OWNER_AVATAR_URL = '/src/assets/images/owner_avatar_1797785584262.jpg';
 
@@ -31,28 +31,29 @@ export const NAV_ITEMS: Array<{
 interface AppShellProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
-  storeName: string;
-  branchName: string;
-  hasAnySample: boolean;
-  onResetDemo: () => void;
-  isResetting: boolean;
+  businesses: BusinessSummaryItem[];
+  currentBusinessId: string;
+  isDemoStore: boolean;
+  onSwitchBusiness: (businessId: string) => void;
+  onAddBusiness: () => void;
   children: ReactNode;
 }
 
 export function AppShell({
   activeSection,
   onSelectSection,
-  storeName,
-  branchName,
-  hasAnySample,
-  onResetDemo,
-  isResetting,
+  businesses,
+  currentBusinessId,
+  isDemoStore,
+  onSwitchBusiness,
+  onAddBusiness,
   children,
 }: AppShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
 
   const currentMeta = NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
+  const currentSummary = businesses.find((b) => b.businessId === currentBusinessId);
 
   const handleNavClick = (id: NavSection) => {
     onSelectSection(id);
@@ -85,13 +86,48 @@ export function AppShell({
         </button>
       </div>
 
-      {/* Store context summary */}
-      <div className="border-b border-white/10 px-6 py-4">
-        <p className="text-xs text-slate-300">目前管理店家</p>
-        <p className="mt-1 truncate text-sm font-semibold text-white">{storeName || '尚未設定店家'}</p>
-        {branchName ? (
-          <p className="mt-0.5 truncate text-xs text-slate-300">{branchName}</p>
+      {/* Store switcher & Add/Import CTA */}
+      <div className="border-b border-white/10 px-4 py-4 space-y-2.5">
+        <div className="flex items-center justify-between px-1">
+          <label htmlFor="sidebar-store-switcher" className="text-[11px] font-medium text-slate-300">
+            目前管理店家（共 {businesses.length} 家）
+          </label>
+        </div>
+
+        <select
+          id="sidebar-store-switcher"
+          value={currentBusinessId}
+          onChange={(e) => {
+            onSwitchBusiness(e.target.value);
+            setMobileOpen(false);
+          }}
+          aria-label="切換管理店家"
+          className="w-full rounded-lg border border-white/20 bg-[#16355C] px-3 py-2 text-sm font-medium text-white focus:border-white/50 focus:outline-none min-h-[40px]"
+        >
+          {businesses.map((biz) => (
+            <option key={biz.businessId} value={biz.businessId} className="bg-[#0F2744] text-white">
+              {biz.name}
+              {biz.branchName ? `（${biz.branchName}）` : ''}
+              {biz.isDemo ? ' · 範例' : ''}
+            </option>
+          ))}
+        </select>
+
+        {currentSummary?.address ? (
+          <p className="truncate px-1 text-[11px] text-slate-300">{currentSummary.address}</p>
         ) : null}
+
+        <button
+          type="button"
+          onClick={() => {
+            onAddBusiness();
+            setMobileOpen(false);
+          }}
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-white/15 min-h-[38px] whitespace-nowrap"
+        >
+          <Plus className="h-3.5 w-3.5 shrink-0" />
+          <span>新增 / 匯入店家</span>
+        </button>
       </div>
 
       {/* Primary navigation */}
@@ -118,19 +154,9 @@ export function AppShell({
         })}
       </nav>
 
-      {/* Sidebar footer: reset sample data + owner profile */}
-      <div className="border-t border-white/10 px-4 py-4 space-y-3">
-        <button
-          type="button"
-          onClick={onResetDemo}
-          disabled={isResetting}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/15 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 whitespace-nowrap"
-        >
-          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-          <span>{isResetting ? '正在重置...' : '重置為範例資料'}</span>
-        </button>
-
-        <div className="flex items-center gap-3 px-1 pt-1">
+      {/* Sidebar footer: owner profile */}
+      <div className="border-t border-white/10 px-4 py-4">
+        <div className="flex items-center gap-3 px-1">
           {!avatarError ? (
             <img
               src={OWNER_AVATAR_URL}
@@ -145,8 +171,8 @@ export function AppShell({
             </div>
           )}
           <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-medium text-white">店家管理模式</p>
-            <p className="truncate text-xs text-slate-300">無需登入 · 本機即時操作</p>
+            <p className="truncate text-xs font-medium text-white">多店家管理工作區</p>
+            <p className="truncate text-[11px] text-slate-300">各店家資料完全獨立</p>
           </div>
         </div>
       </div>
@@ -189,8 +215,8 @@ export function AppShell({
               <Menu className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2 min-w-0">
-              <span className="hidden sm:inline text-sm text-[#64748B] whitespace-nowrap shrink-0">
-                HotPot AI
+              <span className="hidden sm:inline text-sm text-[#64748B] truncate max-w-[180px]">
+                {currentSummary?.name || 'HotPot AI'}
               </span>
               <span className="hidden sm:inline text-[#CBD5E1]" aria-hidden="true">
                 /
@@ -201,7 +227,7 @@ export function AppShell({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {activeSection !== 'studio' ? (
               <button
                 type="button"
@@ -224,14 +250,21 @@ export function AppShell({
 
         {/* Page container */}
         <main className="mx-auto w-full max-w-[1220px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {/* Calm inline sample-data disclosure */}
-          {hasAnySample ? (
-            <div className="mb-6 flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3 text-xs text-[#475569]">
+          {/* Calm inline demo-store disclosure ONLY when viewing demo store */}
+          {isDemoStore ? (
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] pb-3 text-xs text-[#475569]">
               <p className="leading-relaxed">
-                <strong className="font-semibold text-[#0F2744]">範例資料說明</strong>
+                <strong className="font-semibold text-[#0F2744]">範例店家說明</strong>
                 <span className="mx-2 text-[#CBD5E1]" aria-hidden="true">·</span>
-                <span>目前畫面包含預先建立的火鍋店「範例資料」，方便您先體驗操作流程；您可以隨時新增、修改並保存成自己店家的真實資料。</span>
+                <span>您目前正在檢視預先載入的「範例資料」火鍋店，方便體驗操作流程；您可以隨時點擊左側「新增 / 匯入店家」建立自己的專屬工作區。</span>
               </p>
+              <button
+                type="button"
+                onClick={onAddBusiness}
+                className="font-medium text-[#1F487A] hover:text-[#0F2744] underline underline-offset-4 whitespace-nowrap shrink-0"
+              >
+                匯入我的店家
+              </button>
             </div>
           ) : null}
 

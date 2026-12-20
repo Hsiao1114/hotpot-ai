@@ -7,17 +7,19 @@ interface MarketPageProps {
   store: StoreProfile;
   competitors: Competitor[];
   marketSummary: MarketSummary | null;
-  onAddCompetitor: (payload: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'>) => Promise<void>;
+  onAddCompetitor: (
+    payload: Omit<Competitor, 'id' | 'businessId' | 'updatedAt' | 'isSample'>,
+  ) => Promise<void>;
   onUpdateCompetitor: (
     id: string,
-    payload: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'>,
+    payload: Omit<Competitor, 'id' | 'businessId' | 'updatedAt' | 'isSample'>,
   ) => Promise<void>;
   onDeleteCompetitor: (id: string) => Promise<void>;
   onAnalyzeMarket: () => Promise<void>;
   onUseOpportunityForStrategy: (opportunityText: string) => void;
 }
 
-const EMPTY_FORM: Omit<Competitor, 'id' | 'updatedAt' | 'isSample'> = {
+const EMPTY_FORM: Omit<Competitor, 'id' | 'businessId' | 'updatedAt' | 'isSample'> = {
   name: '',
   district: '',
   hotpotStyle: '',
@@ -97,20 +99,42 @@ export function MarketPage({
     }
   };
 
-  // Compute price band comparison bounds
+  // Compute price band comparison bounds (skip self bar if averageSpend is not set)
   const parsedCompetitorPrices = competitors
     .map((c) => ({ name: c.name, isSelf: false, range: parsePriceRangeText(c.priceRange), raw: c.priceRange }))
     .filter((item): item is { name: string; isSelf: boolean; range: NonNullable<typeof item.range>; raw: string } => item.range !== null);
 
-  const priceRows = [
-    {
-      name: `${store.name}（本店均消）`,
-      isSelf: true,
-      range: { min: Math.max(0, store.averageSpend - 60), max: store.averageSpend + 60, mid: store.averageSpend },
-      raw: `均消 NT$ ${store.averageSpend.toLocaleString()} / 人`,
-    },
-    ...parsedCompetitorPrices,
-  ];
+  const selfPriceRow =
+    store.averageSpend > 0
+      ? [
+          {
+            name: `${store.name}（本店均消）`,
+            isSelf: true,
+            range: {
+              min: Math.max(0, store.averageSpend - 60),
+              max: store.averageSpend + 60,
+              mid: store.averageSpend,
+            },
+            raw: `均消 NT$ ${store.averageSpend.toLocaleString()} / 人`,
+          },
+        ]
+      : store.priceRange
+        ? (() => {
+            const parsed = parsePriceRangeText(store.priceRange);
+            return parsed
+              ? [
+                  {
+                    name: `${store.name}（本店區間）`,
+                    isSelf: true,
+                    range: parsed,
+                    raw: store.priceRange,
+                  },
+                ]
+              : [];
+          })()
+        : [];
+
+  const priceRows = [...selfPriceRow, ...parsedCompetitorPrices];
 
   const globalMaxPrice = Math.max(
     1200,
@@ -168,50 +192,60 @@ export function MarketPage({
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-base font-semibold text-[#0F2744]">價格帶定位比較</h3>
           <span className="text-xs text-[#64748B] tabular-nums">
-            新台幣／人（依目前輸入區間呈現，基準上限 NT$ {scaleMax.toLocaleString()}）
+            {priceRows.length > 0
+              ? `新台幣／人（依目前輸入區間呈現，基準上限 NT$ ${scaleMax.toLocaleString()}）`
+              : '請先設定本店客單價或新增競品價格區間'}
           </span>
         </div>
 
-        <div className="space-y-4">
-          {priceRows.map((row, idx) => {
-            const leftPct = Math.max(0, Math.min(96, (row.range.min / scaleMax) * 100));
-            const widthPct = Math.max(4, Math.min(100 - leftPct, ((row.range.max - row.range.min) / scaleMax) * 100));
-            return (
-              <div key={`${row.name}-${idx}`} className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center">
-                <div className="sm:col-span-4 truncate">
-                  <span
-                    className={`text-sm ${
-                      row.isSelf ? 'font-bold text-[#0F2744]' : 'font-medium text-[#334155]'
-                    }`}
-                  >
-                    {row.name}
-                  </span>
-                </div>
-                <div className="sm:col-span-6">
-                  <div className="relative h-3 w-full rounded-full bg-[#EEF2F7]">
-                    <div
-                      className={`absolute top-0 h-3 rounded-full ${
-                        row.isSelf ? 'bg-[#0F2744]' : 'bg-[#64748B]'
-                      }`}
-                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    />
+        {priceRows.length > 0 ? (
+          <>
+            <div className="space-y-4">
+              {priceRows.map((row, idx) => {
+                const leftPct = Math.max(0, Math.min(96, (row.range.min / scaleMax) * 100));
+                const widthPct = Math.max(4, Math.min(100 - leftPct, ((row.range.max - row.range.min) / scaleMax) * 100));
+                return (
+                  <div key={`${row.name}-${idx}`} className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center">
+                    <div className="sm:col-span-4 truncate">
+                      <span
+                        className={`text-sm ${
+                          row.isSelf ? 'font-bold text-[#0F2744]' : 'font-medium text-[#334155]'
+                        }`}
+                      >
+                        {row.name}
+                      </span>
+                    </div>
+                    <div className="sm:col-span-6">
+                      <div className="relative h-3 w-full rounded-full bg-[#EEF2F7]">
+                        <div
+                          className={`absolute top-0 h-3 rounded-full ${
+                            row.isSelf ? 'bg-[#0F2744]' : 'bg-[#64748B]'
+                          }`}
+                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="sm:col-span-2 sm:text-right font-mono text-xs text-[#475569] tabular-nums whitespace-nowrap">
+                      {row.raw}
+                    </div>
                   </div>
-                </div>
-                <div className="sm:col-span-2 sm:text-right font-mono text-xs text-[#475569] tabular-nums whitespace-nowrap">
-                  {row.raw}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+                );
+              })}
+            </div>
 
-        <div className="flex justify-between border-t border-[#E2E8F0] pt-3 font-mono text-xs text-[#64748B] tabular-nums sm:pl-[33.333%] sm:pr-[16.666%]">
-          <span>0</span>
-          <span>{Math.round(scaleMax * 0.25)}</span>
-          <span>{Math.round(scaleMax * 0.5)}</span>
-          <span>{Math.round(scaleMax * 0.75)}</span>
-          <span>{scaleMax}+</span>
-        </div>
+            <div className="flex justify-between border-t border-[#E2E8F0] pt-3 font-mono text-xs text-[#64748B] tabular-nums sm:pl-[33.333%] sm:pr-[16.666%]">
+              <span>0</span>
+              <span>{Math.round(scaleMax * 0.25)}</span>
+              <span>{Math.round(scaleMax * 0.5)}</span>
+              <span>{Math.round(scaleMax * 0.75)}</span>
+              <span>{scaleMax}+</span>
+            </div>
+          </>
+        ) : (
+          <p className="rounded-lg bg-[#F8FAFC] px-4 py-6 text-center text-sm text-[#64748B]">
+            尚未有可比較的價格資料。您可以在「店家資料」填寫平均客單價，或點擊右上角「新增競品店家」開始建立價格帶比較。
+          </p>
+        )}
       </section>
 
       {/* Side-by-Side Comparison Matrix */}
@@ -242,16 +276,18 @@ export function MarketPage({
                   <span className="ml-1.5 text-xs font-normal text-[#1F487A]">· 本店</span>
                 </td>
                 <td className="py-3.5 pr-4 text-xs text-[#334155]">
-                  {store.hotpotTypes[0] || '精緻火鍋'}
+                  {store.hotpotTypes[0] || '尚未提供'}
                 </td>
                 <td className="py-3.5 pr-4 font-mono text-xs font-semibold text-[#0F2744] tabular-nums whitespace-nowrap">
-                  均消 NT$ {store.averageSpend.toLocaleString()}
+                  {store.averageSpend > 0
+                    ? `均消 NT$ ${store.averageSpend.toLocaleString()}`
+                    : store.priceRange || '尚未提供'}
                 </td>
                 <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
-                  {store.features[0] || '尚未設定特色'}
+                  {store.features[0] || '尚未提供'}
                 </td>
                 <td className="py-3.5 pr-4 text-xs text-[#334155] leading-relaxed">
-                  {store.broths.slice(0, 2).join('、') || '尚未設定湯底'}
+                  {store.broths.slice(0, 2).join('、') || '尚未提供'}
                 </td>
                 <td className="py-3.5 pr-6 text-xs text-[#475569]">
                   {store.customGoalNote ? '規劃中' : '請前往行銷顧問設定'}

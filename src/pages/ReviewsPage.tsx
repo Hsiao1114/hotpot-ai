@@ -16,6 +16,7 @@ import {
 import { computeReviewMetrics, computeTopicBreakdown, formatShortDate } from '../utils/metrics';
 
 interface ReviewsPageProps {
+  storeName: string;
   reviews: CustomerReview[];
   reviewAnalysis: ReviewAnalysisSummary | null;
   onAddReview: (payload: {
@@ -41,6 +42,7 @@ const DIM_KEYS: ReviewDimensionKey[] = [
 ];
 
 export function ReviewsPage({
+  storeName,
   reviews,
   reviewAnalysis,
   onAddReview,
@@ -233,6 +235,17 @@ export function ReviewsPage({
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <p className="leading-relaxed">{aiNoticeError}</p>
         </div>
+      ) : null}
+
+      {reviews.length === 0 ? (
+        <section className="rounded-xl border border-[#E2E8F0] bg-white p-6">
+          <h3 className="text-base font-semibold text-[#0F2744]">
+            「{storeName}」目前尚無顧客評論
+          </h3>
+          <p className="mt-1.5 text-sm leading-relaxed text-[#475569]">
+            本工作區不會帶入其他店家或範例店的評論資料。請使用下方的「上傳 CSV 檔案」或「輸入單筆評論文字」匯入顧客回饋，即可立即查看情緒分布、主題熱點與 AI 六大面向分析。
+          </p>
+        </section>
       ) : null}
 
       {/* Sentiment Distribution Overview */}
@@ -908,7 +921,9 @@ export function ReviewsPage({
           ))}
           {filteredReviews.length === 0 ? (
             <li className="py-10 text-center text-sm text-[#64748B]">
-              沒有符合目前篩選條件的評論。
+              {reviews.length === 0
+                ? `「${storeName}」尚未匯入任何顧客評論，請於上方上傳 CSV 或輸入單筆評論。`
+                : '沒有符合目前篩選條件的評論。'}
             </li>
           ) : null}
         </ul>

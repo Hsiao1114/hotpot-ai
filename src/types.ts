@@ -23,6 +23,8 @@ export type MarketingGoalId =
   | 'signature_push'
   | 'group_dining';
 
+export type FieldSource = 'google_maps' | 'user' | 'missing';
+
 export interface MenuItem {
   id: string;
   name: string;
@@ -34,22 +36,51 @@ export interface MenuItem {
 }
 
 export interface StoreProfile {
+  businessId: string;
   name: string;
   branchName: string;
   address: string;
   phone: string;
+  googleMapsUrl: string;
+  googlePlaceId: string;
+  latitude: number | null;
+  longitude: number | null;
+  website: string;
   businessHours: string;
+  openingDays: string[];
+  closedDays: string;
   hotpotTypes: string[];
+  priceRange: string;
+  googleRating: number | null;
+  googleReviewCount: number | null;
+  brandStory: string;
+  mainProducts: string[];
   broths: string[];
+  signatureIngredients: string[];
   features: string[];
+  brandPositioning: string;
   averageSpend: number;
   seatCount: number;
   targetAudience: string;
   currentGoalId: MarketingGoalId;
   customGoalNote: string;
   menuItems: MenuItem[];
+  fieldSources: Record<string, FieldSource>;
+  createdAt: string;
   updatedAt: string;
   isSample?: boolean;
+  isDemo?: boolean;
+}
+
+export interface GoogleMapsImportResult {
+  inputRaw: string;
+  resolvedUrl: string;
+  inputType: 'share_url' | 'maps_url' | 'place_id';
+  apiUsed: boolean;
+  apiNote: string;
+  steps: Array<{ label: string; status: 'done' | 'skipped' | 'warning'; detail: string }>;
+  draft: Omit<StoreProfile, 'businessId' | 'createdAt' | 'updatedAt'>;
+  missingFields: string[];
 }
 
 export interface DimensionScores {
@@ -63,6 +94,7 @@ export interface DimensionScores {
 
 export interface CustomerReview {
   id: string;
+  businessId: string;
   author: string;
   source: string;
   date: string;
@@ -96,6 +128,7 @@ export interface ReviewAnalysisSummary {
 
 export interface Competitor {
   id: string;
+  businessId: string;
   name: string;
   district: string;
   hotpotStyle: string;
@@ -123,6 +156,7 @@ export interface AdvisorStrategy {
   headline: string;
   storeBasisSummary?: string;
   budgetPreference?: string;
+  missingInfoNotes?: string[];
   problemAnalysis: string[];
   storeStrengths: string[];
   marketOpportunities: string[];
@@ -165,20 +199,78 @@ export interface ContentDraft {
     voiceoverTip?: string;
   };
   cta: string;
+  missingInfoNote?: string;
   updatedAt: string;
-  source: 'sample' | 'ai';
+  source: 'sample' | 'ai' | 'user';
 }
 
-export interface WorkspaceData {
+export interface BusinessWorkspace {
+  businessId: string;
   store: StoreProfile;
   reviews: CustomerReview[];
   reviewAnalysis: ReviewAnalysisSummary | null;
   competitors: Competitor[];
   marketSummary: MarketSummary | null;
-  advisorStrategies: Record<MarketingGoalId, AdvisorStrategy>;
-  contentDrafts: Record<SocialPlatform, ContentDraft>;
-  aiConfigured: boolean;
+  advisorStrategies: Partial<Record<MarketingGoalId, AdvisorStrategy>>;
+  contentDrafts: Partial<Record<SocialPlatform, ContentDraft>>;
 }
+
+export interface BusinessSummaryItem {
+  businessId: string;
+  name: string;
+  branchName: string;
+  address: string;
+  isDemo: boolean;
+  reviewCount: number;
+  competitorCount: number;
+  updatedAt: string;
+}
+
+export interface WorkspaceResponse {
+  currentBusinessId: string | null;
+  businesses: BusinessSummaryItem[];
+  currentBusiness: BusinessWorkspace | null;
+  aiConfigured: boolean;
+  placesApiConfigured: boolean;
+}
+
+export interface MultiBusinessStoreFile {
+  ownerScopeId: string;
+  currentBusinessId: string | null;
+  businesses: BusinessWorkspace[];
+}
+
+export const FIELD_SOURCE_LABELS: Record<FieldSource, string> = {
+  google_maps: 'Google Maps 已取得',
+  user: '使用者自行填寫',
+  missing: '尚未提供',
+};
+
+export const STORE_FIELD_LABELS: Record<string, string> = {
+  name: '店家名稱',
+  address: '店家地址',
+  phone: '店家電話',
+  googleMapsUrl: 'Google Maps 網址',
+  googlePlaceId: 'Google Place ID',
+  coordinates: '經緯度',
+  website: '官方網站',
+  businessHours: '營業時間',
+  openingDays: '每週營業日',
+  closedDays: '公休日',
+  hotpotTypes: '店家類型',
+  priceRange: '價格區間',
+  googleRating: 'Google 評分',
+  googleReviewCount: '評論總數',
+  brandStory: '品牌故事',
+  features: '店家特色',
+  mainProducts: '主打商品',
+  broths: '招牌湯底',
+  signatureIngredients: '特色食材',
+  targetAudience: '目標客群',
+  brandPositioning: '品牌定位',
+};
+
+export const WEEKDAYS = ['週一', '週二', '週三', '週四', '週五', '週六', '週日'];
 
 export const DIMENSION_LABELS: Record<ReviewDimensionKey, string> = {
   broth: '湯底',
@@ -237,3 +329,61 @@ export const PLATFORM_META: Record<
     audienceHint: '適合口語化老闆視角、幕後熬湯日常與互動留言討論',
   },
 };
+
+export function createEmptyStoreDraft(): Omit<StoreProfile, 'businessId' | 'createdAt' | 'updatedAt'> {
+  return {
+    name: '',
+    branchName: '',
+    address: '',
+    phone: '',
+    googleMapsUrl: '',
+    googlePlaceId: '',
+    latitude: null,
+    longitude: null,
+    website: '',
+    businessHours: '',
+    openingDays: [],
+    closedDays: '',
+    hotpotTypes: [],
+    priceRange: '',
+    googleRating: null,
+    googleReviewCount: null,
+    brandStory: '',
+    mainProducts: [],
+    broths: [],
+    signatureIngredients: [],
+    features: [],
+    brandPositioning: '',
+    averageSpend: 0,
+    seatCount: 0,
+    targetAudience: '',
+    currentGoalId: 'new_customers',
+    customGoalNote: '',
+    menuItems: [],
+    fieldSources: {
+      name: 'missing',
+      address: 'missing',
+      phone: 'missing',
+      googleMapsUrl: 'missing',
+      googlePlaceId: 'missing',
+      coordinates: 'missing',
+      website: 'missing',
+      businessHours: 'missing',
+      openingDays: 'missing',
+      closedDays: 'missing',
+      hotpotTypes: 'missing',
+      priceRange: 'missing',
+      googleRating: 'missing',
+      googleReviewCount: 'missing',
+      brandStory: 'missing',
+      features: 'missing',
+      mainProducts: 'missing',
+      broths: 'missing',
+      signatureIngredients: 'missing',
+      targetAudience: 'missing',
+      brandPositioning: 'missing',
+    },
+    isSample: false,
+    isDemo: false,
+  };
+}
